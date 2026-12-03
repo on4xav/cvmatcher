@@ -1,0 +1,12 @@
+# Vérifie les mises à jour toutes les heures (et au démarrage si une vérification a été manquée).
+[Unit]
+Description=Vérification horaire des mises à jour de CV Matcher
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -12,19 +12,35 @@ Application web (Flask) qui compare un CV aux offres d'emploi publiques du Forem
 ## Installation (Linux / Raspberry Pi)
 
 ```bash
-python3 -m venv venv
-venv/bin/pip install flask requests pdfplumber scikit-learn pillow gunicorn
+sudo git clone https://github.com/on4xav/cvmatcher.git /opt/cvmatcher
+sudo chown -R $USER: /opt/cvmatcher
+cd /opt/cvmatcher
+sudo deploy/installer.sh
 sudo apt install tesseract-ocr tesseract-ocr-fra   # facultatif, pour les CV scannés
+```
+
+`installer.sh` crée l'environnement Python, le fichier de réglages `.env`, et installe :
+
+- **`cvmatcher.service`** : démarre l'application au boot et la relance si elle s'arrête ;
+- **`cvmatcher-maj.timer`** : vérifie GitHub toutes les heures ; s'il y a une nouvelle
+  version, la télécharge, installe les bibliothèques ajoutées et redémarre l'application.
+  Les fichiers modifiés à la main sur le serveur ne sont jamais écrasés (mise à jour annulée).
+
+```bash
+systemctl status cvmatcher                  # état
+journalctl -u cvmatcher -f                  # journal de l'application
+journalctl -u cvmatcher-maj                 # historique des mises à jour
+sudo deploy/mettre_a_jour.sh                # forcer une mise à jour tout de suite
+sudo systemctl disable --now cvmatcher-maj.timer   # couper les mises à jour automatiques
 ```
 
 `BE.txt` (codes postaux belges, [GeoNames](https://www.geonames.org/), CC BY 4.0) est inclus.
 Les offres sont téléchargées automatiquement au premier démarrage (`offres_cache.json`).
 
-## Lancement
+## Lancement manuel (sans service)
 
 ```bash
 ./lancer.sh                      # test en réseau local (HOST=0.0.0.0, sans HTTPS)
-venv/bin/gunicorn -w 1 --threads 8 -b 127.0.0.1:8001 --timeout 300 cv_matcher_public:app
 ```
 
 En production, publier derrière un proxy HTTPS (Apache) et garder **un seul processus**

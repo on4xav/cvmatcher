@@ -1,0 +1,6 @@
+flask
+requests
+pdfplumber
+scikit-learn
+pillow
+gunicorn

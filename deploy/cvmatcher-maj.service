@@ -1,0 +1,9 @@
+# Cherche une nouvelle version sur GitHub ; lancé par cvmatcher-maj.timer.
+[Unit]
+Description=Mise à jour de CV Matcher depuis GitHub
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@DIR@/deploy/mettre_a_jour.sh

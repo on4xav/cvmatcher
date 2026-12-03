@@ -1,0 +1,20 @@
+# Démarre CV Matcher au boot et le relance s'il s'arrête.
+# Installé par deploy/installer.sh (les @...@ sont remplacés à l'installation).
+[Unit]
+Description=CV Matcher
+Wants=network-online.target
+After=network-online.target ollama.service
+
+[Service]
+User=@USER@
+WorkingDirectory=@DIR@
+# Valeurs par défaut, modifiables dans @DIR@/.env
+Environment=HOST=127.0.0.1 PORT=8001 PYTHONUNBUFFERED=1
+EnvironmentFile=-@DIR@/.env
+# UN SEUL processus : les sessions sont gardées en mémoire de ce processus
+ExecStart=@DIR@/venv/bin/gunicorn -w 1 --threads 8 -b ${HOST}:${PORT} --timeout 300 cv_matcher_public:app
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

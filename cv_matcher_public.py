@@ -578,7 +578,9 @@ def _dans_cv(libelle: str, motifs: list[str], cv: str) -> bool:
 # l'analyse ou de la lettre (une requête par offre, seul le numéro de l'offre est envoyé).
 FOREM_DETAIL_URL = "https://www.leforem.be/recherche-offres/api/Diffusion/DetailOffre/{}"
 DETAILS_TTL = 6 * 3600
-_DETAILS: dict[str, tuple[float, str]] = {}
+_DETAILS: dict[str, tuple[float, dict]] = {}
+CIVILITES = {"mme": "Madame", "mme.": "Madame", "madame": "Madame", "mevr.": "Madame", "mevrouw": "Madame",
+             "m.": "Monsieur", "mr": "Monsieur", "mr.": "Monsieur", "monsieur": "Monsieur", "dhr.": "Monsieur"}
 _DETAILS_VERROU = threading.Lock()
 
 
@@ -602,11 +604,47 @@ def _libelles(v) -> list[str]:
     return []
 
 
-def detail_forem(offre: dict) -> str:
-    """Missions et profil demandé, lus sur le site du Forem (vide si indisponible)."""
+def _modalites(h: dict) -> dict:
+    """« Modalités de candidature » du Forem : lien, e-mail, téléphone, personne de contact."""
+    if not isinstance(h, dict):
+        return {}
+    m = {}
+    lien = str(h.get("webAddress") or "").strip()
+    if re.fullmatch(r"https?://[^\s<>\"']+", lien):
+        m["lien"] = lien
+    email = str(h.get("email") or "").strip()
+    if RE_EMAIL.fullmatch(email):
+        m["email"] = email
+    tel = str(h.get("telephone") or "").strip()
+    if re.fullmatch(r"\+?[\d ./()-]{8,20}", tel):
+        m["tel"] = tel
+    contact = re.sub(r"\s+", " ", str(h.get("formattedName") or "")).strip()
+    if contact and len(contact) <= 60 and not re.search(r"[<>@]|\d", contact):
+        if contact.isupper():
+            contact = contact.title()
+        contact = re.sub(r"(?i)\bresources\s+humaines\b", "ressources humaines", contact)
+        civ = CIVILITES.get(str(h.get("personNameAffix") or "").strip().lower())
+        if civ and not contact.lower().startswith(("mme", "madame", "m.", "monsieur", "mr")):
+            contact = f"{civ} {contact}"
+        m["contact"] = contact
+    adr = h.get("postalAddress") or {}
+    if isinstance(adr, dict):
+        rue = ", ".join(str(x).strip() for x in (adr.get("adresse") or []) if str(x).strip())
+        loc = " ".join(str(x).strip() for x in (adr.get("codePostal"), adr.get("municipalite")) if x and str(x).strip())
+        if rue and loc:                                     # un code postal seul ne sert à rien
+            m["adresse"] = f"{rue}\n{loc}"
+    return m
+
+
+def _detail_vide() -> dict:
+    return {"texte": "", "postuler": {}}
+
+
+def detail_forem(offre: dict) -> dict:
+    """Missions, profil demandé et modalités de candidature, lus sur le site du Forem."""
     num = (offre.get("numero") or "").strip()
     if not num.isdigit():
-        return ""
+        return _detail_vide()
     with _DETAILS_VERROU:
         en_cache = _DETAILS.get(num)
     if en_cache and time.time() - en_cache[0] < DETAILS_TTL:
@@ -618,7 +656,7 @@ def detail_forem(offre: dict) -> str:
         d = r.json()
     except Exception as exc:  # noqa: BLE001 — sans détail, on garde les données ouvertes
         print(f"Détail de l'offre {num} indisponible : {exc}")
-        return ""
+        return _detail_vide()
     morceaux = []
     for titre, valeur in (("Missions", _html_en_texte(d.get("descriptionJob") or "")),
                           ("Profil demandé", _html_en_texte(d.get("commentaireGeneral") or "")),
@@ -630,21 +668,22 @@ def detail_forem(offre: dict) -> str:
                           ("Langues", ", ".join(_libelles(d.get("langues"))))):
         if valeur and str(valeur).strip():
             morceaux.append(f"{titre} : {str(valeur).strip()}")
-    texte = "\n".join(morceaux)[:3000]
+    detail = {"texte": "\n".join(morceaux)[:3000], "postuler": _modalites(d.get("howToApply"))}
     with _DETAILS_VERROU:
         if len(_DETAILS) > 500:
             for cle in sorted(_DETAILS, key=lambda k: _DETAILS[k][0])[:100]:
                 del _DETAILS[cle]
-        _DETAILS[num] = (time.time(), texte)
-    return texte
+        _DETAILS[num] = (time.time(), detail)
+    return detail
 
 
 def offre_complete(offre: dict) -> dict:
     """L'offre avec le texte de l'annonce en tête de sa description."""
     detail = detail_forem(offre)
-    if not detail:
-        return offre
-    return {**offre, "description": detail + "\n" + offre.get("description", ""), "detail": True}
+    if not detail["texte"]:
+        return {**offre, "postuler": detail["postuler"]}
+    return {**offre, "description": detail["texte"] + "\n" + offre.get("description", ""),
+            "detail": True, "postuler": detail["postuler"]}
 
 
 # Mots de liaison des phrases de l'IA (« certificat VCA », « maîtrise de SAP ») : ignorés
@@ -783,6 +822,14 @@ def detecter_moteur() -> str:
 
 def analyser_offre(cv_texte: str, offre: dict) -> dict:
     offre = offre_complete(offre)
+    postuler = dict(offre.get("postuler") or {})
+    if postuler.get("email"):
+        postuler["objet"] = f"Candidature : {' '.join(offre['titre'].split())}" + (
+            f" (offre Le Forem n° {offre['numero']})" if offre.get("numero") else "")
+    return {**_analyser(cv_texte, offre), "postuler": postuler}
+
+
+def _analyser(cv_texte: str, offre: dict) -> dict:
     mc = analyser_mots_cles(cv_texte, offre)
     if not offre.get("detail"):
         mc["note"] = ["Texte de l'annonce indisponible : analyse sur le titre et le métier seulement"] + mc["note"]
@@ -965,8 +1012,17 @@ def _entete_lettre(offre: dict, coord: dict | None = None) -> str:
         contact = "[Téléphone] – " + contact
     localite = f"{c['cp']} {c['localite']}" if c.get("localite") else "[Code postal et localité]"
     expediteur = "\n".join((c.get("nom") or "[Prénom Nom]", c.get("rue") or "[Adresse]", localite, contact))
-    destinataire = "\n".join(x for x in (offre.get("employeur") or "[Nom de l'employeur]",
-                                          (offre.get("lieu") or "").split(" (+")[0].title()) if x)
+    po = offre.get("postuler") or {}
+    lignes_dest = [offre.get("employeur") or "[Nom de l'employeur]"]
+    contact = po.get("contact") or ""
+    if re.search(r"(?i)ressources humaines|\brh\b|\bhr\b|recrutement", contact):
+        lignes_dest.append("À l'attention du service des ressources humaines")
+    elif re.search(r"(?i)\b(responsable|service|direction|directeur|directrice|gérant|manager)\b", contact):
+        lignes_dest.append(f"À l'attention de : {contact}")
+    elif contact:
+        lignes_dest.append(f"À l'attention de {contact}")
+    lignes_dest.append(po.get("adresse") or (offre.get("lieu") or "").split(" (+")[0].title())
+    destinataire = "\n".join(x for x in lignes_dest if x)
     refs = []
     if offre.get("numero"):
         refs.append(f"offre Le Forem n° {offre['numero']}")
@@ -976,7 +1032,7 @@ def _entete_lettre(offre: dict, coord: dict | None = None) -> str:
     ref = f"Réf. : {', '.join(refs)}\n" if refs else ""
     return (f"{expediteur}\n\n{destinataire}\n\n"
             f"{c.get('localite') or '[Localité]'}, le {_date_du_jour()}\n\n"
-            f"Objet : candidature au poste de {offre['titre']}\n{ref}\n"
+            f"Objet : candidature au poste de {' '.join(offre['titre'].split())}\n{ref}\n"
             "Madame, Monsieur,\n\n")
 
 
@@ -1443,6 +1499,10 @@ PAGE = r"""<!doctype html>
   .btn { min-height:48px; border-radius:12px; font:inherit; font-weight:700; cursor:pointer; width:100%; }
   .btn-plein { background:var(--vert); color:#fff; border:none; font-size:1.1rem; min-height:56px; }
   .btn-contour { background:#fff; color:var(--vert); border:1.5px solid var(--vert); }
+  .postuler { margin-top:10px; display:grid; gap:8px; }
+  .postuler strong { margin-bottom:-4px; }
+  a.lien-btn { display:flex; align-items:center; justify-content:center; text-decoration:none;
+               box-sizing:border-box; padding:0 12px; text-align:center; overflow-wrap:anywhere; }
   .btn-rouge { background:#fff; color:var(--rouge); border:1.5px solid var(--rouge); width:auto; padding:0 14px; min-height:40px; }
   .pilules { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
   .pilules.trois { grid-template-columns:repeat(3,1fr); }
@@ -1805,11 +1865,28 @@ async function analyser(i, btn, zone) {
     if (d.note && d.note.length) bloc.append(el('strong', {}, 'À noter'), ul(d.note));
     if (!d.colle.length && !d.manque.length) bloc.append(el('p', { style: 'margin:0 0 6px' }, 'Aucune exigence précise repérée dans cette offre.'));
     if (d.conseil) bloc.append(el('strong', {}, 'Conseil'), el('p', { style: 'margin:4px 0 0' }, d.conseil));
+    const po = d.postuler || {};
+    const blocPostuler = el('div', { class: 'postuler' });
+    if (po.lien || po.email || po.tel) {
+      blocPostuler.append(el('strong', {}, 'Postuler'));
+      if (po.contact) blocPostuler.append(el('p', { class: 'petit', style: 'margin:2px 0 6px' }, 'Contact : ' + po.contact));
+      if (po.lien && /^https?:\/\//.test(po.lien))
+        blocPostuler.append(el('a', { class: 'btn btn-plein lien-btn', href: po.lien, target: '_blank', rel: 'noopener' },
+                               'Postuler en ligne ↗'));
+      if (po.email)
+        blocPostuler.append(el('a', { class: 'btn btn-contour lien-btn',
+          href: 'mailto:' + po.email + '?subject=' + encodeURIComponent(po.objet || 'Candidature') }, 'Écrire à ' + po.email));
+      if (po.tel)
+        blocPostuler.append(el('a', { class: 'btn btn-contour lien-btn', href: 'tel:' + po.tel.replace(/[^\d+]/g, '') },
+                               'Appeler le ' + po.tel));
+      if (po.lien) blocPostuler.append(el('p', { class: 'petit', style: 'margin:4px 0 0' },
+        'Si la page de candidature ne montre plus l\'offre, elle a été retirée chez le partenaire : vérifiez sur le Forem.'));
+    }
     const zoneLettre = el('div');
     const btnLettre = el('button', { type: 'button', class: 'btn btn-contour', style: 'margin-top:10px' },
                          'Rédiger une lettre de motivation');
     btnLettre.addEventListener('click', () => rediger(i, btnLettre, zoneLettre));
-    zone.replaceChildren(bloc, btnLettre, zoneLettre);
+    zone.replaceChildren(bloc, ...(blocPostuler.childElementCount ? [blocPostuler] : []), btnLettre, zoneLettre);
     btn.remove();
   } catch { btn.textContent = 'Réessayer'; btn.disabled = false; }
 }

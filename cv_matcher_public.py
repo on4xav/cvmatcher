@@ -84,7 +84,10 @@ FENETRE_IP_MIN = int(os.environ.get("FENETRE_IP_MIN", "10"))      # ...par tranc
 # est installé, sinon l'analyse par mots-clés. Le choix est affiché au démarrage.
 LLM_BACKEND = os.environ.get("LLM_BACKEND", "auto").lower()
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
+# Réflexion de Claude avant de répondre : « low » suffit pour comparer un CV à une
+# offre et garde des réponses rapides et bon marché (low, medium, high).
+EFFORT_CLAUDE = os.environ.get("EFFORT_CLAUDE", "low")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
 
@@ -751,24 +754,45 @@ N'invente aucune exigence : si l'offre ne demande rien d'autre que ce que le CV 
 laisse "manque" vide. Ne cite jamais le nom, l'adresse ou les coordonnées de la personne."""
 
 
+_CLAUDE = None
+
+
+def _client_claude():
+    """Client de l'API Claude, créé au premier usage (la clé vient du .env)."""
+    global _CLAUDE
+    if _CLAUDE is None:
+        import anthropic
+        if not ANTHROPIC_API_KEY:
+            raise RuntimeError("ANTHROPIC_API_KEY non défini")
+        _CLAUDE = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY, timeout=120, max_retries=2)
+    return _CLAUDE
+
+
+def _demande_claude(prompt: str, longueur: int) -> dict:
+    # max_tokens compte aussi la réflexion du modèle : on laisse de la marge, seul
+    # ce qui est réellement produit est facturé.
+    return {"model": CLAUDE_MODEL, "max_tokens": max(4000, longueur * 4),
+            "output_config": {"effort": EFFORT_CLAUDE},
+            "messages": [{"role": "user", "content": prompt}]}
+
+
+def _flux_claude(prompt: str, longueur: int):
+    """Morceaux de texte écrits par Claude, dès qu'ils arrivent."""
+    with _client_claude().messages.stream(**_demande_claude(prompt, longueur)) as flux:
+        yield from flux.text_stream
+        if flux.get_final_message().stop_reason == "refusal":
+            raise RuntimeError("demande refusée par Claude")
+
+
 def appeler_llm(prompt: str, en_json: bool = True, longueur: int = 250,
                 temperature: float = 0.2, contexte: int = 2048) -> str:
     """en_json : réponse JSON (analyse) ou texte libre (lettre).
     longueur : nombre de « mots » (tokens) maximum de la réponse."""
     if MOTEUR == "claude":
-        if not ANTHROPIC_API_KEY:
-            raise RuntimeError("ANTHROPIC_API_KEY non défini")
-        r = requests.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
-                     "content-type": "application/json"},
-            json={"model": CLAUDE_MODEL, "max_tokens": max(600, longueur * 2),
-                  "temperature": temperature,
-                  "messages": [{"role": "user", "content": prompt}]},
-            timeout=120,
-        )
-        r.raise_for_status()
-        return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+        reponse = _client_claude().messages.create(**_demande_claude(prompt, longueur))
+        if reponse.stop_reason == "refusal":
+            raise RuntimeError("demande refusée par Claude")
+        return "".join(b.text for b in reponse.content if b.type == "text")
     demande = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False,
                "keep_alive": "30m",                     # garde le modèle chargé entre deux analyses
                "options": _options_ollama(temperature, longueur, contexte)}
@@ -800,7 +824,9 @@ def _options_ollama(temperature: float, longueur: int, contexte: int) -> dict:
 
 def cv_pour_llm(cv_texte: str) -> str:
     if MOTEUR == "claude":
-        return cv_texte[:6000]
+        # Les coordonnées (e-mail, téléphone, adresse) restent sur le serveur :
+        # l'en-tête de la lettre est rempli ici, Claude n'en a pas besoin.
+        return re.sub(r"\n\s*\n+", "\n", nettoyer_cv(cv_texte)).strip()[:6000]
     texte = re.sub(r"\s+", " ", nettoyer_cv(cv_texte)).strip()
     cv = _sans_accents(cv_texte)
     acquis = [libelle for libelle, motifs in EXIGENCES if _dans_cv(libelle, motifs, cv)]
@@ -1127,14 +1153,13 @@ def flux_lettre(cv_texte: str, offre: dict):
             description=offre["description"][:LETTRE_DESCRIPTION],
             atouts=", ".join(atouts) or "à déduire du CV")
         try:
-            if MOTEUR == "ollama":
-                morceaux = []
-                for m in _flux_ollama(prompt, LETTRE_LONGUEUR, 0.5, 3072):
-                    morceaux.append(m)
-                    yield ligne({"t": m})
-                texte = "".join(morceaux)
-            else:                                   # Claude répond en quelques secondes
-                texte = appeler_llm(prompt, en_json=False, longueur=LETTRE_LONGUEUR, temperature=0.5)
+            flux = (_flux_ollama(prompt, LETTRE_LONGUEUR, 0.5, 3072) if MOTEUR == "ollama"
+                    else _flux_claude(prompt, LETTRE_LONGUEUR))
+            morceaux = []
+            for m in flux:
+                morceaux.append(m)
+                yield ligne({"t": m})
+            texte = "".join(morceaux)
             corps = _nettoyer_lettre(texte)
             ia = len(corps) > 200
         except Exception as exc:  # noqa: BLE001 — l'IA en panne ne doit pas bloquer la personne
@@ -1641,7 +1666,8 @@ PAGE = r"""<!doctype html>
       Il reste en mémoire le temps de votre visite et est effacé dès que vous fermez la page
       (au plus tard après {{ ttl }} minutes d'inactivité).
       {% if backend == 'claude' %}
-      Pour l'analyse détaillée d'une offre, le texte du CV est transmis au service d'IA Claude (Anthropic).
+      Pour l'analyse détaillée d'une offre et la lettre de motivation, le texte du CV est transmis
+      au service d'IA Claude (Anthropic), sans votre e-mail, votre téléphone ni votre adresse.
       {% else %}
       L'analyse est faite sur notre serveur : votre CV n'est transmis à aucun service extérieur.
       {% endif %}

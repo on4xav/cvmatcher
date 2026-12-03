@@ -90,6 +90,7 @@ En production, publier derrière un proxy HTTPS (Apache) et garder **un seul pro
 | `OLLAMA_MODEL` | `qwen2.5:3b` | modèle local |
 | `OLLAMA_THREADS` | cœurs − 1 | cœurs donnés au modèle local (`0` = tous) ; Ollama tourne aussi avec une priorité plus basse que le site |
 | `ANTHROPIC_API_KEY` | – | requis pour `claude` (le CV est alors envoyé à Anthropic) |
+| `CLAUDE_MODEL` / `EFFORT_CLAUDE` | `claude-haiku-5-5` / `low` | modèle Claude et profondeur de sa réflexion |
 | `HOST` / `PORT` | `127.0.0.1` / `8001` | adresse d'écoute |
 | `TRUST_PROXY` | `1` si HOST=127.0.0.1 | se fier aux en-têtes X-Forwarded-* |
 | `OFFRES_MAJ_HEURES` | `6` | fréquence de mise à jour des offres |

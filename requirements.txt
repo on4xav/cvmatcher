@@ -4,3 +4,4 @@ pdfplumber
 scikit-learn
 pillow
 gunicorn
+anthropic>=2,<3

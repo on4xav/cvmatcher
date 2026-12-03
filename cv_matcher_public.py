@@ -70,6 +70,14 @@ SCORE_REF = float(os.environ.get("SCORE_REF", "0.30"))
 
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8001"))
+# En-têtes X-Forwarded-* d'Apache : on ne s'y fie que derrière un proxy.
+# Exposé directement (HOST=0.0.0.0), n'importe qui pourrait les falsifier.
+TRUST_PROXY = os.environ.get("TRUST_PROXY", "1" if HOST in ("127.0.0.1", "localhost") else "0") == "1"
+
+# Protection contre la surcharge : lire un CV scanné (OCR) peut prendre plus d'une minute.
+LECTURES_SIMULTANEES = int(os.environ.get("LECTURES_SIMULTANEES", "2"))
+MAX_CV_PAR_IP = int(os.environ.get("MAX_CV_PAR_IP", "10"))        # envois de CV...
+FENETRE_IP_MIN = int(os.environ.get("FENETRE_IP_MIN", "10"))      # ...par tranche de N minutes
 
 # "auto" (défaut) : utilise l'IA locale (Ollama) si elle répond et que le modèle
 # est installé, sinon l'analyse par mots-clés. Le choix est affiché au démarrage.
@@ -99,7 +107,41 @@ class RequeteEnMemoire(Request):
 app = Flask(__name__)
 app.request_class = RequeteEnMemoire
 app.config["MAX_CONTENT_LENGTH"] = MAX_CV_MO * 1024 * 1024
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+if TRUST_PROXY:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+
+# ============================================================================
+# Limites anti-surcharge (en mémoire, aucune donnée personnelle conservée
+# au-delà de l'adresse IP et de l'heure, effacées après FENETRE_IP_MIN minutes)
+# ============================================================================
+LECTURES = threading.BoundedSemaphore(LECTURES_SIMULTANEES)
+ENVOIS_PAR_IP: dict[str, list[float]] = {}
+VERROU_IP = threading.Lock()
+
+
+def ip_autorisee(ip: str) -> bool:
+    maintenant = time.time()
+    limite = maintenant - FENETRE_IP_MIN * 60
+    with VERROU_IP:
+        for k in [k for k, v in ENVOIS_PAR_IP.items() if not v or v[-1] < limite]:
+            del ENVOIS_PAR_IP[k]  # ménage des IP inactives
+        envois = [t for t in ENVOIS_PAR_IP.get(ip, []) if t >= limite]
+        if len(envois) >= MAX_CV_PAR_IP:
+            ENVOIS_PAR_IP[ip] = envois
+            return False
+        envois.append(maintenant)
+        ENVOIS_PAR_IP[ip] = envois
+        return True
+
+
+def _nombre(valeur, mini: float, maxi: float) -> float | None:
+    """Convertit une saisie en nombre borné ; None si invalide (au lieu d'une erreur 500)."""
+    try:
+        x = float(valeur)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) and mini <= x <= maxi else None
 
 
 # ============================================================================
@@ -809,19 +851,30 @@ def api_analyser():
     nom = (fichier.filename or "").lower() if fichier else ""
     if not nom.endswith((".pdf",) + EXT_IMAGES):
         return jsonify(erreur="Merci de choisir un CV en PDF, ou une photo (JPG, PNG)."), 400
+    if not ip_autorisee(request.remote_addr or "?"):
+        return jsonify(erreur=f"Trop d'envois de CV : réessayez dans {FENETRE_IP_MIN} minutes."), 429
 
-    # 1. Texte du CV, lu en mémoire ; le fichier est oublié juste après
+    # Saisies vérifiées AVANT la lecture du CV (qui peut être longue)
+    lat = _nombre(request.form.get("lat"), -90, 90)
+    lon = _nombre(request.form.get("lon"), -180, 180)
+    rayon = _nombre(request.form.get("rayon", "25"), 0, 1e6)
+    rayon = 25 if rayon is None else int(min(max(rayon, 5), 150))
+
+    # 1. Texte du CV, lu en mémoire ; le fichier est oublié juste après.
+    #    Nombre de lectures simultanées limité : l'OCR occupe tout un cœur.
+    if not LECTURES.acquire(timeout=30):
+        fichier.stream.close()
+        return jsonify(erreur="Le serveur est très occupé, réessayez dans une minute."), 503
     try:
         cv_texte, erreur_lecture = lire_cv(fichier.stream, nom)
     finally:
+        LECTURES.release()
         fichier.stream.close()
     if erreur_lecture:
         return jsonify(erreur=erreur_lecture), 400
 
     # 2. Localisation : coordonnées du navigateur, sinon code postal / commune
-    lat, lon = request.form.get("lat"), request.form.get("lon")
-    if lat and lon:
-        lat, lon = float(lat), float(lon)
+    if lat is not None and lon is not None:
         l = lieu_le_plus_proche(lat, lon)
         nom_lieu = f"{l['nom']} ({l['cp']})" if l else "votre position"
     else:
@@ -831,8 +884,7 @@ def api_analyser():
         # Code postal affiché : si un nom de commune existe deux fois, l'erreur se voit
         lat, lon, nom_lieu = l["lat"], l["lon"], f"{l['nom']} ({l['cp']})"
 
-    rayon = min(max(int(request.form.get("rayon", "25")), 5), 150)
-    mots = request.form.get("mots", "").strip()[:100]
+    mots =request.form.get("mots", "").strip()[:100]
     nb_voulu = int(request.form.get("nb", "30")) if request.form.get("nb", "").isdigit() else 30
     nb_voulu = nb_voulu if nb_voulu in NB_CHOIX else 30
 
@@ -870,9 +922,10 @@ def api_detail(i):
     if not 0 <= i < len(s["offres"]):
         return jsonify(erreur="Offre inconnue."), 404
     if MOTEUR in ("ollama", "claude"):  # la limite ne sert qu'à protéger le LLM
-        if s["analyses"] >= MAX_ANALYSES_PAR_SESSION:
-            return jsonify(erreur=f"Limite de {MAX_ANALYSES_PAR_SESSION} analyses atteinte pour cette visite."), 429
-        s["analyses"] += 1
+        with VERROU:  # deux clics simultanés ne doivent pas dépasser la limite
+            if s["analyses"] >= MAX_ANALYSES_PAR_SESSION:
+                return jsonify(erreur=f"Limite de {MAX_ANALYSES_PAR_SESSION} analyses atteinte pour cette visite."), 429
+            s["analyses"] += 1
     try:
         return jsonify(analyser_offre(s["cv"], s["offres"][i]))
     except Exception as exc:  # noqa: BLE001
@@ -1260,4 +1313,7 @@ window.addEventListener('pagehide', effacer);
 
 if __name__ == "__main__":
     # 127.0.0.1 : accessible uniquement par Apache. Jamais debug=True en public.
+    if HOST not in ("127.0.0.1", "localhost"):
+        print(f"  !! Écoute sur {HOST} sans HTTPS : les CV circulent en clair sur le réseau. "
+              "Réservé aux tests en réseau local.")
     app.run(host=HOST, port=PORT, debug=False, threaded=True)

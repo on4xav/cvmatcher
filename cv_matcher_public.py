@@ -292,6 +292,8 @@ def _convertir(rec: dict) -> dict | None:
         "contrat": _txt("typecontrat"),
         "employeur": _txt("nomemployeur"),
         "lien": rec.get("url"),
+        "numero": str(rec.get("numerooffreforem") or ""),
+        "reference": str(rec.get("referenceexterne") or ""),
         "description": description[:4000],
         "langues": _txt("langues"),
         "etudes": _txt("niveauxetudes"),
@@ -717,8 +719,8 @@ def analyser_offre(cv_texte: str, offre: dict) -> dict:
 # ============================================================================
 # Lettre de motivation (à la demande, après l'analyse d'une offre)
 # ============================================================================
-# Les coordonnées ne sont jamais envoyées ni écrites par l'IA : la lettre garde des
-# cases [Prénom Nom], [Adresse]... que la personne complète elle-même.
+# Les coordonnées ne passent jamais par l'IA : elles sont lues dans le CV ici même
+# (sans IA) et placées dans l'en-tête. Ce qui n'est pas trouvé reste [entre crochets].
 MAX_LETTRES_PAR_SESSION = int(os.environ.get("MAX_LETTRES", "5"))
 MOIS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
         "septembre", "octobre", "novembre", "décembre")
@@ -756,13 +758,125 @@ def _date_du_jour() -> str:
     return f"{t.tm_mday} {MOIS[t.tm_mon - 1]} {t.tm_year}"
 
 
-def _entete_lettre(offre: dict) -> str:
+RE_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+RE_TEL = re.compile(r"(?<![\d+])(?:(?:\+|00)\s?\d{2,3}\s?(?:\(0\)\s?)?|0)[1-9](?:[\s./-]?\d){7,8}(?!\d)")
+RE_RUE = re.compile(r"\b(rue|avenue|av\.|chauss[ée]e|place|chemin|boulevard|bd|clos|all[ée]e|route|quai|"
+                    r"impasse|square|drève|dr[eè]ve|sentier|voie|cour|r[ée]sidence|cit[ée]|hameau|thier|"
+                    r"[a-zà-ÿ]*straat|[a-zà-ÿ]*laan|[a-zà-ÿ]*weg|[a-zà-ÿ]*plein)\b", re.I)
+RE_CP = re.compile(r"(?:\b[BbLlFf]\s?-\s?)?\b([1-9]\d{3})\s+([A-ZÀ-Ý][\wÀ-ÿ'’.-]*(?:[ -][\wÀ-ÿ'’.-]+){0,3})")
+RE_ETIQUETTE = re.compile(r"^\s*(nom(?:\s+et\s+pr[ée]nom)?|pr[ée]nom(?:\s+et\s+nom)?|adresse|domicile|"
+                          r"t[ée]l(?:[ée]phone)?\.?|gsm|portable|mobile|e-?mail|courriel|mail)\s*[:：]\s*(.+)$", re.I)
+PARTICULES = {"de", "du", "des", "d'", "van", "der", "den", "le", "la", "von", "di", "da", "dos"}
+PAS_UN_NOM = re.compile(r"curriculum|vitae|\bcv\b|profil|exp[ée]rience|formation|comp[ée]tence|langue|"
+                        r"permis|n[ée]e? le|nationalit|objet|contact|coordonn|adresse|candidat|lettre|"
+                        r"\bans\b|automobile|technique|recherche|disponible", re.I)
+
+
+def _cp_valide(cp: str, localite: str) -> bool:
+    """Le code postal existe-t-il, avec une localité qui ressemble ?"""
+    noms = [_normaliser(l["nom"]) for l in LIEUX if l["cp"] == cp]
+    if not noms:
+        return False
+    loc = _normaliser(localite)
+    return any(n.startswith(loc[:4]) or loc.startswith(n[:4]) for n in noms)
+
+
+def _forme_nom(brut: str) -> str | None:
+    """« DUPONT Jean » -> « Jean Dupont » ; refuse ce qui ne ressemble pas à un nom."""
+    brut = re.split(r"\s[-–|•·,]\s|\s{3,}|\t", brut.strip())[0].strip(" ,;:-–")
+    mots = brut.split()
+    if not 2 <= len(mots) <= 4 or PAS_UN_NOM.search(brut) or re.search(r"\d|@", brut):
+        return None
+    if not all(re.fullmatch(r"[A-ZÀ-Ý][A-Za-zÀ-ÿ'’-]+", m) or m.lower() in PARTICULES for m in mots):
+        return None
+    if any(_sans_accents(m.lower()) in MOTS_VIDES for m in mots if m.lower() not in PARTICULES):
+        return None
+    if all(m.isupper() or m.lower() in PARTICULES for m in mots):
+        return " ".join(m if m.lower() in PARTICULES else m.capitalize() for m in mots)
+    noms = [m for m in mots if m.isupper() and len(m) > 1]
+    prenoms = [m for m in mots if m not in noms]
+    if noms and prenoms and mots[0] in noms:                       # NOM Prénom -> Prénom Nom
+        return " ".join(prenoms + [n.capitalize() for n in noms])
+    return " ".join(m.capitalize() if m.isupper() and len(m) > 1 else m for m in mots)
+
+
+def extraire_coordonnees(cv_texte: str) -> dict:
+    """Nom, adresse, téléphone et e-mail lus dans le CV, sans IA (rien ne sort du serveur).
+    Ce qui n'est pas trouvé est absent du résultat."""
+    coord = {}
+    lignes = [l.strip() for l in cv_texte.splitlines() if l.strip()]
+    etiquettes = {}
+    for l in lignes[:60]:
+        m = RE_ETIQUETTE.match(l)
+        if m:
+            etiquettes.setdefault(_sans_accents(m.group(1).lower())[:3], m.group(2).strip())
+    if m := RE_EMAIL.search(cv_texte):
+        coord["email"] = m.group(0).rstrip(".")
+    for m in RE_TEL.finditer(cv_texte):
+        chiffres = re.sub(r"\D", "", m.group(0))
+        if 9 <= len(chiffres) <= 13:
+            coord["tel"] = re.sub(r"\s+", " ", m.group(0)).strip()
+            break
+
+    # Nom : étiquette « Nom : », sinon une des premières lignes qui ressemble à un nom
+    if "nom" in etiquettes:
+        nom = etiquettes["nom"]
+        if "pre" in etiquettes and etiquettes["pre"].lower() not in nom.lower():
+            nom = f"{etiquettes['pre']} {nom}"
+        coord["nom"] = _forme_nom(nom) or nom.strip()
+    else:
+        for l in lignes[:8]:
+            if RE_EMAIL.search(l) or RE_TEL.search(l):
+                continue
+            if nom := _forme_nom(l):
+                coord["nom"] = nom
+                break
+
+    # Adresse : « 4141 Louveigné » (code postal belge existant), avec la rue juste avant
+    zone = [etiquettes["adr"]] if "adr" in etiquettes else []
+    zone += [l for l in lignes[:40]]
+    for k, l in enumerate(zone):
+        m = RE_CP.search(l)
+        if not m:
+            continue
+        cp, localite = m.group(1), m.group(2).strip(" .,")
+        localite = re.split(r"\s[-–|•·]\s|\s{2,}|[,;(]|\s(?:t[ée]l|gsm|e-?mail)\b", localite, flags=re.I)[0].strip()
+        avant = l[:m.start()].strip(" ,–-|")
+        if not (_cp_valide(cp, localite) or (RE_RUE.search(avant) and len(localite) > 1)):
+            continue
+        avant = re.split(r"\s[|•·]\s", avant)[-1].strip(" ,–-")
+        avant = re.sub(r"^(adresse|domicile)\s*[:：]\s*", "", avant, flags=re.I)
+        if RE_RUE.search(avant) or re.search(r"\d", avant):
+            coord["rue"] = avant
+        elif k > 0 and RE_RUE.search(zone[k - 1]) and len(zone[k - 1]) < 70:
+            coord["rue"] = re.sub(r"^(adresse|domicile)\s*[:：]\s*", "", zone[k - 1], flags=re.I).strip(" ,")
+        coord["localite"] = localite if not localite.isupper() else localite.title()
+        coord["cp"] = cp
+        break
+    return coord
+
+
+def _entete_lettre(offre: dict, coord: dict | None = None) -> str:
+    c = coord or {}
+    contact = " – ".join(x for x in (c.get("tel"), c.get("email")) if x) or "[Téléphone] – [E-mail]"
+    if c.get("tel") and not c.get("email"):
+        contact += " – [E-mail]"
+    elif c.get("email") and not c.get("tel"):
+        contact = "[Téléphone] – " + contact
+    localite = f"{c['cp']} {c['localite']}" if c.get("localite") else "[Code postal et localité]"
+    expediteur = "\n".join((c.get("nom") or "[Prénom Nom]", c.get("rue") or "[Adresse]", localite, contact))
     destinataire = "\n".join(x for x in (offre.get("employeur") or "[Nom de l'employeur]",
                                           (offre.get("lieu") or "").split(" (+")[0].title()) if x)
-    return ("[Prénom Nom]\n[Adresse]\n[Code postal et localité]\n[Téléphone] – [E-mail]\n\n"
-            f"{destinataire}\n\n"
-            f"[Localité], le {_date_du_jour()}\n\n"
-            f"Objet : candidature au poste de {offre['titre']}\n\n"
+    refs = []
+    if offre.get("numero"):
+        refs.append(f"offre Le Forem n° {offre['numero']}")
+    if offre.get("reference") and (offre.get("numero") or "?") not in offre["reference"] \
+            and "FOREM" not in offre["reference"].upper():             # réf. du site d'origine (Jobat...)
+        refs.append(f"réf. {offre['reference']}" if refs else offre["reference"])
+    ref = f"Réf. : {', '.join(refs)}\n" if refs else ""
+    return (f"{expediteur}\n\n{destinataire}\n\n"
+            f"{c.get('localite') or '[Localité]'}, le {_date_du_jour()}\n\n"
+            f"Objet : candidature au poste de {offre['titre']}\n{ref}\n"
             "Madame, Monsieur,\n\n")
 
 
@@ -832,7 +946,9 @@ def flux_lettre(cv_texte: str, offre: dict):
     def ligne(obj):
         return json.dumps(obj, ensure_ascii=False) + "\n"
 
-    entete = _entete_lettre(offre)
+    coord = extraire_coordonnees(cv_texte)
+    nom = coord.get("nom")
+    entete = _entete_lettre(offre, coord)
     yield ligne({"debut": entete})
     corps, ia = None, False
     if MOTEUR in ("ollama", "claude"):
@@ -857,7 +973,7 @@ def flux_lettre(cv_texte: str, offre: dict):
             print(f"Erreur IA lettre ({MOTEUR}) : {exc} -> lettre modèle")
     if not ia:
         corps = _lettre_modele(cv_texte, offre)
-    yield ligne({"lettre": entete + corps + "\n\n[Prénom Nom]\n", "ia": ia})
+    yield ligne({"lettre": entete + corps + f"\n\n{nom or '[Prénom Nom]'}\n", "ia": ia})
 
 
 MOTEUR = detecter_moteur()
@@ -1643,8 +1759,8 @@ async function rediger(i, btn, zone) {
     texte.readOnly = false; texte.value = fin.lettre; texte.scrollTop = 0;
     const info = el('p', { class: 'petit', style: 'margin:6px 0' },
       (fin.ia ? 'Proposition rédigée par l\'IA à partir de votre CV : relisez-la et corrigez-la. '
-              : 'Lettre modèle (sans IA) : complétez les passages entre crochets. ') +
-      'Remplacez les éléments [entre crochets] par vos coordonnées. Rien n\'est enregistré : copiez-la avant de fermer la page.');
+              : 'Lettre modèle (sans IA) : personnalisez-la. ') +
+      'Coordonnées et numéro de l\'offre repris de votre CV et du Forem : vérifiez-les et complétez ce qui reste [entre crochets]. Rien n\'est enregistré : copiez-la avant de fermer la page.');
     const copier = el('button', { type: 'button', class: 'btn btn-plein', style: 'font-size:1rem;min-height:48px' }, 'Copier la lettre');
     copier.addEventListener('click', async () => {
       try { await navigator.clipboard.writeText(texte.value); }

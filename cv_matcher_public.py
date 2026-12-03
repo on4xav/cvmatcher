@@ -1190,14 +1190,22 @@ $('formulaire').addEventListener('submit', async e => {
   const bouton = $('envoyer');
   bouton.disabled = true;
   bouton.textContent = 'Analyse en cours... (un CV scanné peut prendre jusqu\'à une minute)';
+  // Chaque étape a son propre message (avec le détail technique entre parenthèses),
+  // pour savoir où ça coince : lecture du fichier, réseau, réponse du serveur ou affichage.
+  const detail = ex => ` (${ex && ex.name || 'Erreur'} : ${ex && ex.message || ex})`;
   try {
-    const r = await fetch('api/analyser', { method: 'POST', body: fd });
-    const data = await r.json();
+    try { await cv.slice(0, 16).arrayBuffer(); }
+    catch (ex) { erreur('erreur-depot', 'Le fichier n\'a pas pu être lu sur cet appareil. ' +
+                 'Copiez-le dans « Téléchargements » puis choisissez-le à nouveau.' + detail(ex)); return; }
+    let r;
+    try { r = await fetch('api/analyser', { method: 'POST', body: fd }); }
+    catch (ex) { erreur('erreur-depot', 'Connexion impossible, réessayez.' + detail(ex)); return; }
+    let data;
+    try { data = await r.json(); }
+    catch (ex) { erreur('erreur-depot', `Réponse inattendue du serveur (code ${r.status}), réessayez.`); return; }
     if (!r.ok) { erreur('erreur-depot', data.erreur || 'Erreur inattendue.'); return; }
-    afficherResultats(data);
-  } catch (ex) {
-    console.error(ex);
-    erreur('erreur-depot', 'Connexion impossible, réessayez. Si cela se répète, essayez un fichier plus léger.');
+    try { afficherResultats(data); }
+    catch (ex) { console.error(ex); erreur('erreur-depot', 'Les résultats n\'ont pas pu être affichés.' + detail(ex)); }
   }
   finally { bouton.disabled = false; bouton.textContent = 'Analyser mon CV'; }
 });

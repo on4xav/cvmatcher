@@ -7,6 +7,8 @@ Application web (Flask) qui compare un CV aux offres d'emploi publiques du Forem
   (en RAM) est effacée à la fermeture de la page ou après 20 min d'inactivité.
 - **Classement local** : métier, vocabulaire (TF-IDF) et exigences (permis, VCA, langues…).
 - **Analyse détaillée** d'une offre : IA locale Ollama, API Claude, ou mots-clés sans IA.
+- **Lettre de motivation** : après l'analyse d'une offre, un brouillon adapté au CV et à l'offre
+  (modifiable, à copier ou télécharger ; rien n'est enregistré).
 - **CV scannés / photos** : OCR local avec Tesseract (facultatif).
 - **Installable sur téléphone** (PWA) depuis Chrome.
 
@@ -92,3 +94,4 @@ En production, publier derrière un proxy HTTPS (Apache) et garder **un seul pro
 | `OFFRES_MAJ_HEURES` | `6` | fréquence de mise à jour des offres |
 | `MAX_CV_PAR_IP` / `FENETRE_IP_MIN` | `10` / `10` | envois de CV max par IP et par fenêtre |
 | `LECTURES_SIMULTANEES` | `2` | lectures de CV (OCR) en parallèle |
+| `MAX_LETTRES` | `5` | lettres de motivation max par session |

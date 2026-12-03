@@ -618,7 +618,10 @@ Réponds UNIQUEMENT par un objet JSON, sans texte autour :
 Ne cite jamais le nom, l'adresse ou les coordonnées de la personne."""
 
 
-def appeler_llm(prompt: str) -> str:
+def appeler_llm(prompt: str, en_json: bool = True, longueur: int = 250,
+                temperature: float = 0.2, contexte: int = 2048) -> str:
+    """en_json : réponse JSON (analyse) ou texte libre (lettre).
+    longueur : nombre de « mots » (tokens) maximum de la réponse."""
     if MOTEUR == "claude":
         if not ANTHROPIC_API_KEY:
             raise RuntimeError("ANTHROPIC_API_KEY non défini")
@@ -626,21 +629,21 @@ def appeler_llm(prompt: str) -> str:
             "https://api.anthropic.com/v1/messages",
             headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
                      "content-type": "application/json"},
-            json={"model": CLAUDE_MODEL, "max_tokens": 600,
+            json={"model": CLAUDE_MODEL, "max_tokens": max(600, longueur * 2),
+                  "temperature": temperature,
                   "messages": [{"role": "user", "content": prompt}]},
-            timeout=60,
+            timeout=120,
         )
         r.raise_for_status()
         return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
-    r = requests.post(
-        f"{OLLAMA_URL}/api/generate",
-        json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False, "format": "json",
-              "keep_alive": "30m",                      # garde le modèle chargé entre deux analyses
-              "options": {"temperature": 0.2,
-                          "num_predict": 250,           # réponse courte = beaucoup plus rapide
-                          "num_ctx": 2048}},
-        timeout=OLLAMA_TIMEOUT,
-    )
+    demande = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False,
+               "keep_alive": "30m",                     # garde le modèle chargé entre deux analyses
+               "options": {"temperature": temperature,
+                           "num_predict": longueur,     # réponse courte = beaucoup plus rapide
+                           "num_ctx": contexte}}
+    if en_json:
+        demande["format"] = "json"
+    r = requests.post(f"{OLLAMA_URL}/api/generate", json=demande, timeout=OLLAMA_TIMEOUT)
     r.raise_for_status()
     return r.json().get("response", "")
 
@@ -711,6 +714,114 @@ def analyser_offre(cv_texte: str, offre: dict) -> dict:
             "conseil": str(data.get("conseil", "")) or mc["conseil"]}
 
 
+# ============================================================================
+# Lettre de motivation (à la demande, après l'analyse d'une offre)
+# ============================================================================
+# Les coordonnées ne sont jamais envoyées ni écrites par l'IA : la lettre garde des
+# cases [Prénom Nom], [Adresse]... que la personne complète elle-même.
+MAX_LETTRES_PAR_SESSION = int(os.environ.get("MAX_LETTRES", "5"))
+MOIS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
+        "septembre", "octobre", "novembre", "décembre")
+
+PROMPT_LETTRE = """Tu es conseiller emploi en Belgique. Rédige en français le CORPS d'une lettre de
+motivation pour cette offre, à partir de ce CV.
+
+CV :
+---
+{cv}
+---
+
+Offre :
+Poste : {titre}
+Employeur : {employeur}
+Lieu : {lieu}
+Détails : {description}
+
+Points du CV qui correspondent à l'offre : {atouts}
+
+Consignes :
+- 3 paragraphes courts (220 à 300 mots au total), ton sincère et professionnel, vouvoiement.
+- 1er paragraphe : le poste visé et pourquoi cet employeur ou ce poste intéresse.
+- 2e paragraphe : 2 ou 3 expériences ou compétences RÉELLES du CV utiles pour ce poste.
+  N'invente aucune expérience, aucun diplôme, aucune compétence absente du CV.
+- 3e paragraphe : disponibilité pour un entretien.
+- Termine par : « Je vous prie d'agréer, Madame, Monsieur, l'expression de mes salutations distinguées. »
+- N'écris PAS d'en-tête, d'objet, de date, de « Madame, Monsieur, » ni de signature.
+- N'écris jamais le nom, l'adresse, le téléphone ou l'e-mail de la personne.
+Réponds uniquement par le texte de la lettre."""
+
+
+def _date_du_jour() -> str:
+    t = time.localtime()
+    return f"{t.tm_mday} {MOIS[t.tm_mon - 1]} {t.tm_year}"
+
+
+def _entete_lettre(offre: dict) -> str:
+    destinataire = "\n".join(x for x in (offre.get("employeur") or "[Nom de l'employeur]",
+                                          (offre.get("lieu") or "").split(" (+")[0].title()) if x)
+    return ("[Prénom Nom]\n[Adresse]\n[Code postal et localité]\n[Téléphone] – [E-mail]\n\n"
+            f"{destinataire}\n\n"
+            f"[Localité], le {_date_du_jour()}\n\n"
+            f"Objet : candidature au poste de {offre['titre']}\n\n"
+            "Madame, Monsieur,\n\n")
+
+
+def _nettoyer_lettre(texte: str) -> str:
+    """Retire ce que le modèle ajoute parfois malgré les consignes."""
+    t = texte.strip().strip("`").strip()
+    lignes = t.splitlines()
+    while lignes and re.match(r"^\s*(voici|lettre de motivation|objet\s*:|madame|monsieur|\[?pr[ée]nom)",
+                              lignes[0], re.I):
+        lignes.pop(0)
+    while lignes and re.match(r"^\s*(\[.*\]|cordialement,?|signature)\s*$", lignes[-1], re.I):
+        lignes.pop()
+    t = "\n".join(lignes).strip()
+    return re.sub(r"\n{3,}", "\n\n", t)
+
+
+def _lettre_modele(cv_texte: str, offre: dict) -> str:
+    """Sans IA : une lettre modèle construite à partir des exigences repérées."""
+    mc = analyser_mots_cles(cv_texte, offre)
+    chez = f" chez {offre['employeur']}" if offre.get("employeur") else ""
+    p1 = (f"Votre offre pour le poste de {offre['titre']}{chez} a retenu toute mon attention, "
+          "et je souhaite vous proposer ma candidature.")
+    if mc["colle"]:
+        p2 = ("Mon parcours correspond à plusieurs de vos attentes : "
+              + ", ".join(mc["colle"][:4]) + ". [Ajoutez ici une expérience concrète liée à ce poste : "
+              "où, combien de temps, ce que vous y faisiez.]")
+    else:
+        p2 = ("[Décrivez ici en deux ou trois phrases l'expérience ou la formation qui vous prépare "
+              "le mieux à ce poste.]")
+    if mc["manque"]:
+        p2 += (f" Motivé(e) à progresser, je suis prêt(e) à compléter mes compétences, "
+               f"notamment en matière de {mc['manque'][0].lower()}.")
+    p3 = ("Je serais heureux(se) de vous rencontrer afin de vous exposer plus en détail ma motivation, "
+          "et je reste à votre disposition pour un entretien.")
+    fin = "Je vous prie d'agréer, Madame, Monsieur, l'expression de mes salutations distinguées."
+    return "\n\n".join((p1, p2, p3, fin))
+
+
+def rediger_lettre(cv_texte: str, offre: dict) -> dict:
+    corps, ia = None, False
+    if MOTEUR in ("ollama", "claude"):
+        atouts = analyser_mots_cles(cv_texte, offre)["colle"]
+        try:
+            texte = appeler_llm(
+                PROMPT_LETTRE.format(cv=cv_pour_llm(cv_texte), titre=offre["titre"],
+                                     employeur=offre.get("employeur") or "non précisé",
+                                     lieu=offre.get("lieu") or "", description=offre["description"][:1500],
+                                     atouts=", ".join(atouts) or "à déduire du CV"),
+                en_json=False, longueur=700, temperature=0.5, contexte=4096)
+            corps = _nettoyer_lettre(texte)
+            ia = len(corps) > 200
+        except Exception as exc:  # noqa: BLE001 — l'IA en panne ne doit pas bloquer la personne
+            print(f"Erreur IA lettre ({MOTEUR}) : {exc} -> lettre modèle")
+    if not ia:
+        corps = _lettre_modele(cv_texte, offre)
+    return {"lettre": _entete_lettre(offre) + corps + "\n\n[Prénom Nom]\n",
+            "ia": ia}
+
+
 MOTEUR = detecter_moteur()
 MOTEUR_LIBELLE = {"ollama": f"IA locale ({OLLAMA_MODEL})", "claude": f"IA Claude ({CLAUDE_MODEL})"
                   }.get(MOTEUR, "par mots-clés (sans IA)")
@@ -748,6 +859,8 @@ def accueil():
     return render_template_string(PAGE, backend=MOTEUR, ttl=SESSION_TTL_MIN, synchro=texte_synchro(),
                                   moteur=MOTEUR_LIBELLE, version=VERSION, max_mo=MAX_CV_MO,
                                   attente={"ollama": "(1 à 3 minutes)", "claude": "(quelques secondes)"}
+                                  .get(MOTEUR, ""),
+                                  attente_lettre={"ollama": "(2 à 5 minutes)", "claude": "(quelques secondes)"}
                                   .get(MOTEUR, ""))
 
 
@@ -954,6 +1067,24 @@ def api_detail(i):
         return jsonify(erreur="L'analyse a échoué, réessayez dans un instant."), 502
 
 
+@app.route("/api/lettre/<int:i>", methods=["POST"])
+def api_lettre(i):
+    s = session_courante()
+    if not s:
+        return jsonify(erreur="Session expirée : vos données ont été effacées. Rechargez votre CV."), 410
+    if not 0 <= i < len(s["offres"]):
+        return jsonify(erreur="Offre inconnue."), 404
+    with VERROU:
+        if s.get("lettres", 0) >= MAX_LETTRES_PAR_SESSION:
+            return jsonify(erreur=f"Limite de {MAX_LETTRES_PAR_SESSION} lettres atteinte pour cette visite."), 429
+        s["lettres"] = s.get("lettres", 0) + 1
+    try:
+        return jsonify(rediger_lettre(s["cv"], s["offres"][i]))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Erreur lettre : {exc}")
+        return jsonify(erreur="La lettre n'a pas pu être rédigée, réessayez dans un instant."), 502
+
+
 @app.route("/api/effacer", methods=["POST"])
 def api_effacer():
     effacer_session(request.cookies.get(COOKIE))
@@ -1087,6 +1218,9 @@ PAGE = r"""<!doctype html>
   .analyse { background:var(--fond); border-radius:12px; padding:12px; margin-top:10px; font-size:.95rem; }
   .analyse ul { margin:4px 0 8px; padding-left:20px; }
   .ok { color:var(--vert); font-weight:700; } .ko { color:var(--rouge); font-weight:700; }
+  textarea.lettre { width:100%; box-sizing:border-box; font:inherit; font-size:.95rem; line-height:1.45;
+                    padding:12px; border:1px solid var(--bord); border-radius:12px; background:#fff; color:var(--texte); }
+  .actions-lettre { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
   .erreur { background:#FBEAE4; color:#7A2E12; border-radius:10px; padding:10px 12px; margin-top:12px; }
   .cache { display:none; }
   a { color:var(--vert); }
@@ -1417,7 +1551,43 @@ async function analyser(i, btn, zone) {
     if (d.note && d.note.length) bloc.append(el('strong', {}, 'À noter'), ul(d.note));
     if (!d.colle.length && !d.manque.length) bloc.append(el('p', { style: 'margin:0 0 6px' }, 'Aucune exigence précise repérée dans cette offre.'));
     if (d.conseil) bloc.append(el('strong', {}, 'Conseil'), el('p', { style: 'margin:4px 0 0' }, d.conseil));
-    zone.replaceChildren(bloc);
+    const zoneLettre = el('div');
+    const btnLettre = el('button', { type: 'button', class: 'btn btn-contour', style: 'margin-top:10px' },
+                         'Rédiger une lettre de motivation');
+    btnLettre.addEventListener('click', () => rediger(i, btnLettre, zoneLettre));
+    zone.replaceChildren(bloc, btnLettre, zoneLettre);
+    btn.remove();
+  } catch { btn.textContent = 'Réessayer'; btn.disabled = false; }
+}
+
+// Lettre de motivation : rédigée par le serveur, modifiable ici, puis copiée ou téléchargée.
+// Elle n'est enregistrée nulle part : fermer la page l'efface.
+async function rediger(i, btn, zone) {
+  btn.disabled = true; btn.textContent = 'Rédaction en cours {{ attente_lettre }}...';
+  try {
+    const r = await fetch(`api/lettre/${i}`, { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) { zone.replaceChildren(el('div', { class: 'erreur' }, d.erreur)); btn.textContent = 'Réessayer'; btn.disabled = false; return; }
+    const texte = el('textarea', { class: 'lettre', rows: '18', 'aria-label': 'Lettre de motivation (modifiable)' });
+    texte.value = d.lettre;
+    const info = el('p', { class: 'petit', style: 'margin:6px 0' },
+      (d.ia ? 'Proposition rédigée par l\'IA à partir de votre CV : relisez-la et corrigez-la. '
+            : 'Lettre modèle (sans IA) : complétez les passages entre crochets. ') +
+      'Remplacez les éléments [entre crochets] par vos coordonnées. Rien n\'est enregistré : copiez-la avant de fermer la page.');
+    const copier = el('button', { type: 'button', class: 'btn btn-plein', style: 'font-size:1rem;min-height:48px' }, 'Copier la lettre');
+    copier.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(texte.value); }
+      catch { texte.select(); document.execCommand('copy'); }
+      copier.textContent = 'Copiée ✓'; setTimeout(() => copier.textContent = 'Copier la lettre', 2000);
+    });
+    const telecharger = el('button', { type: 'button', class: 'btn btn-contour' }, 'Télécharger (.txt)');
+    telecharger.addEventListener('click', () => {
+      const blob = new Blob(['﻿' + texte.value], { type: 'text/plain;charset=utf-8' });
+      const a = el('a', { href: URL.createObjectURL(blob), download: 'lettre-de-motivation.txt' });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    });
+    zone.replaceChildren(info, texte, el('div', { class: 'actions-lettre' }, copier, telecharger));
     btn.remove();
   } catch { btn.textContent = 'Réessayer'; btn.disabled = false; }
 }

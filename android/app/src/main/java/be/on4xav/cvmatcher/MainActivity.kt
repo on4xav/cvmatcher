@@ -10,6 +10,9 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.util.Log
+import android.webkit.ConsoleMessage
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
@@ -52,15 +55,46 @@ class MainActivity : AppCompatActivity() {
             rappelFichier = null
             val donnees = res.data?.data
             val p = photo
-            val choix: Array<Uri>? = when {
-                res.resultCode != RESULT_OK -> null
-                donnees != null -> arrayOf(donnees)                      // fichier choisi
+            when {
+                res.resultCode != RESULT_OK -> rappel.onReceiveValue(null)
+                donnees != null -> Thread {                              // fichier choisi
+                    // Copie dans le dossier de l'appli : le moteur web n'arrive pas toujours
+                    // à relire au moment de l'envoi un fichier venant d'une autre appli
+                    // (Téléchargements, Drive, Gmail...) -> « Connexion impossible ».
+                    val copie = copierPourEnvoi(donnees) ?: donnees
+                    runOnUiThread { rappel.onReceiveValue(arrayOf(copie)) }
+                }.start()
                 p != null && p.length() > 0 ->                           // photo prise
-                    arrayOf(FileProvider.getUriForFile(this, "$packageName.fileprovider", p))
-                else -> null
+                    rappel.onReceiveValue(arrayOf(FileProvider.getUriForFile(this, "$packageName.fileprovider", p)))
+                else -> rappel.onReceiveValue(null)
             }
-            rappel.onReceiveValue(choix)
         }
+
+    /** Copie le CV choisi dans le cache de l'appli, avec un nom qui garde son extension. */
+    private fun copierPourEnvoi(source: Uri): Uri? = try {
+        var nom = "cv"
+        contentResolver.query(source, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) nom = c.getString(0)
+        }
+        val type = contentResolver.getType(source).orEmpty()
+        if (!Regex("\\.(pdf|jpe?g|png)$", RegexOption.IGNORE_CASE).containsMatchIn(nom)) {
+            nom += when {
+                type == "application/pdf" -> ".pdf"
+                type == "image/png" -> ".png"
+                type.startsWith("image/") -> ".jpg"
+                else -> ".pdf"
+            }
+        }
+        nom = nom.replace(Regex("[^\\w.\\- ]"), "_").take(80)
+        val dossier = File(cacheDir, "photos").apply { mkdirs() }
+        val dest = File(dossier, nom)
+        val entree = contentResolver.openInputStream(source) ?: throw java.io.IOException("illisible")
+        entree.use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+        FileProvider.getUriForFile(this, "$packageName.fileprovider", dest)
+    } catch (e: Exception) {
+        Log.w("CVMatcher", "Copie du CV impossible", e)
+        null
+    }
 
     // --- Position ------------------------------------------------------------
     private var geoOrigine: String? = null
@@ -118,6 +152,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         web.webChromeClient = object : WebChromeClient() {
+            // Erreurs JavaScript de la page dans le journal Android (adb logcat -s CVMatcher)
+            override fun onConsoleMessage(m: ConsoleMessage): Boolean {
+                Log.i("CVMatcher", "${m.messageLevel()} ${m.message()} (${m.sourceId()}:${m.lineNumber()})")
+                return true
+            }
+
             override fun onShowFileChooser(
                 view: WebView, rappel: ValueCallback<Array<Uri>>, params: FileChooserParams
             ): Boolean {
@@ -160,6 +200,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Sélecteur « Fichiers » (PDF, images) avec, en plus, l'appareil photo. */
     private fun intentionChoixCv(): Intent {
+        effacerPhotos()   // le CV précédent (photo ou copie) n'a plus à rester sur le téléphone
         val fichiers = Intent(Intent.ACTION_GET_CONTENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"

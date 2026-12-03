@@ -1250,7 +1250,13 @@ $('formulaire').addEventListener('submit', async e => {
   // pour savoir où ça coince : lecture du fichier, réseau, réponse du serveur ou affichage.
   const detail = ex => ` (${ex && ex.name || 'Erreur'} : ${ex && ex.message || ex})`;
   try {
-    try { await cv.slice(0, 16).arrayBuffer(); }
+    // On lit TOUT le fichier en mémoire et on envoie cette copie : sur Android, Chrome
+    // relit sinon le fichier d'origine pendant l'envoi et l'annule si le fournisseur
+    // (Téléchargements, Drive...) annonce une autre taille ou date -> « Failed to fetch ».
+    try {
+      const copie = new File([await cv.arrayBuffer()], cv.name, { type: cv.type || 'application/octet-stream' });
+      fd.set('cv', copie);
+    }
     catch (ex) { erreur('erreur-depot', 'Le fichier n\'a pas pu être lu sur cet appareil. ' +
                  'Copiez-le dans « Téléchargements » puis choisissez-le à nouveau.' + detail(ex)); return; }
     let r;

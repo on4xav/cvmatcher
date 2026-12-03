@@ -85,6 +85,11 @@ cat > /etc/caddy/Caddyfile <<EOT
 {
 	# Le port 80 n'est pas utilisé (pas de redirection http -> https)
 	auto_https disable_redirects
+	# Pas de HTTP/3 : il passe par UDP, que la box ne redirige pas. Chrome tentait
+	# HTTP/3, et un envoi de formulaire raté n'est pas réessayé -> « Connexion impossible ».
+	servers {
+		protocols h1 h2
+	}
 }
 
 ${DOMAINE}:${PORT} {
@@ -92,6 +97,8 @@ ${DOMAINE}:${PORT} {
 		dns duckdns {env.DUCKDNS_TOKEN}
 		resolvers 1.1.1.1 9.9.9.9
 	}
+	# Fait oublier aux téléphones l'ancienne annonce HTTP/3 (gardée 30 jours)
+	header Alt-Svc "clear"
 	encode gzip
 	reverse_proxy 127.0.0.1:8001
 }

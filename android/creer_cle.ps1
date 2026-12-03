@@ -31,17 +31,27 @@ $mdp = Lire-MotDePasse "Choisissez un mot de passe pour la clé (8 caractères m
 if ($mdp.Length -lt 8) { throw "Mot de passe trop court." }
 if ($mdp -ne (Lire-MotDePasse "Retapez-le")) { throw "Les deux mots de passe sont différents." }
 
+# Windows PowerShell 5.1 prend tout texte écrit par un programme sur sa sortie d'erreur
+# (la progression d'OpenSSL, les messages de gh) pour une erreur : on lance donc les
+# programmes externes avec $ErrorActionPreference = "Continue" et on juge leur code retour.
+function Lancer([string]$exe, [switch]$Muet) {
+    $ErrorActionPreference = "Continue"
+    $sortie = & $exe @args 2>&1 | ForEach-Object { "$_" }
+    if (-not $Muet -and $sortie) { $sortie | Write-Host }
+    return $LASTEXITCODE
+}
+
 New-Item -ItemType Directory -Force $dossier | Out-Null
 $tmp = Join-Path $env:TEMP ("cvm-" + [guid]::NewGuid())
 New-Item -ItemType Directory $tmp | Out-Null
 try {
     Write-Host "== Création de la clé (valable 27 ans)"
-    & $openssl req -x509 -newkey rsa:2048 -nodes -days 10000 -subj "/CN=CV Matcher/O=on4xav" `
-        -keyout "$tmp\cle.pem" -out "$tmp\cert.pem" 2>$null
-    if ($LASTEXITCODE -ne 0) { throw "Échec de la création du certificat." }
+    $code = Lancer $openssl -Muet req -x509 -newkey rsa:2048 -nodes -days 10000 -subj "/CN=CV Matcher/O=on4xav" `
+        -keyout "$tmp\cle.pem" -out "$tmp\cert.pem"
+    if ($code -ne 0) { throw "Échec de la création du certificat." }
     $env:CVM_MDP = $mdp
-    & $openssl pkcs12 -export -name $alias -inkey "$tmp\cle.pem" -in "$tmp\cert.pem" -out $cle -passout env:CVM_MDP
-    if ($LASTEXITCODE -ne 0) { throw "Échec de la création du fichier de clé." }
+    $code = Lancer $openssl pkcs12 -export -name $alias -inkey "$tmp\cle.pem" -in "$tmp\cert.pem" -out $cle -passout env:CVM_MDP
+    if ($code -ne 0) { throw "Échec de la création du fichier de clé." }
 } finally {
     Remove-Item Env:\CVM_MDP -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
@@ -49,10 +59,14 @@ try {
 
 Write-Host "== Enregistrement dans les secrets GitHub de $depot"
 $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($cle))
-gh secret set KEYSTORE_BASE64   -R $depot --body $b64
-gh secret set KEYSTORE_PASSWORD -R $depot --body $mdp
-gh secret set KEY_PASSWORD      -R $depot --body $mdp
-gh secret set KEY_ALIAS         -R $depot --body $alias
+$secrets = [ordered]@{ KEYSTORE_BASE64 = $b64; KEYSTORE_PASSWORD = $mdp; KEY_PASSWORD = $mdp; KEY_ALIAS = $alias }
+foreach ($nom in $secrets.Keys) {
+    $code = Lancer gh secret set $nom -R $depot --body $secrets[$nom]
+    if ($code -ne 0) {
+        throw "Échec de l'enregistrement du secret $nom. La clé est créée ($cle) : relancez ce script après avoir supprimé ce fichier, ou contactez Claude."
+    }
+}
+$secrets = $null
 $mdp = $null
 
 Write-Host ""

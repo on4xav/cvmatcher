@@ -36,6 +36,7 @@ Plus tard avec gunicorn : UN SEUL processus (le cache est en mémoire de ce proc
     venv/bin/gunicorn -w 1 --threads 8 -b 127.0.0.1:8001 --timeout 300 cv_matcher_public:app
 """
 
+import html
 import io
 import json
 import math
@@ -571,6 +572,96 @@ def _dans_cv(libelle: str, motifs: list[str], cv: str) -> bool:
     return False
 
 
+# Le jeu de données ouvert du Forem ne contient PAS le texte de l'annonce (missions,
+# profil demandé) : seulement le titre, le métier, le contrat... Sans lui, l'IA devinait
+# des exigences. On lit donc l'annonce complète sur le site du Forem, au moment de
+# l'analyse ou de la lettre (une requête par offre, seul le numéro de l'offre est envoyé).
+FOREM_DETAIL_URL = "https://www.leforem.be/recherche-offres/api/Diffusion/DetailOffre/{}"
+DETAILS_TTL = 6 * 3600
+_DETAILS: dict[str, tuple[float, str]] = {}
+_DETAILS_VERROU = threading.Lock()
+
+
+def _html_en_texte(h: str) -> str:
+    t = re.sub(r"(?i)<li[^>]*>", "\n- ", h or "")
+    t = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</div>", "\n", t)
+    t = html.unescape(re.sub(r"<[^>]+>", " ", t)).replace("\xa0", " ")
+    t = re.sub(r"[ \t]+", " ", t)
+    return re.sub(r"\s*\n\s*", "\n", t).strip()
+
+
+def _libelles(v) -> list[str]:
+    if isinstance(v, str):
+        return [v] if v.strip() else []
+    if isinstance(v, dict):
+        lib = v.get("libelle") or v.get("label") or v.get("nom") or ""
+        niv = v.get("experience") or v.get("niveau") or ""
+        return [f"{lib} ({niv})" if lib and niv else lib] if lib else []
+    if isinstance(v, list):
+        return [x for e in v for x in _libelles(e)]
+    return []
+
+
+def detail_forem(offre: dict) -> str:
+    """Missions et profil demandé, lus sur le site du Forem (vide si indisponible)."""
+    num = (offre.get("numero") or "").strip()
+    if not num.isdigit():
+        return ""
+    with _DETAILS_VERROU:
+        en_cache = _DETAILS.get(num)
+    if en_cache and time.time() - en_cache[0] < DETAILS_TTL:
+        return en_cache[1]
+    try:
+        r = requests.get(FOREM_DETAIL_URL.format(num), timeout=8,
+                         headers={"Accept": "application/json", "User-Agent": "CVMatcher"})
+        r.raise_for_status()
+        d = r.json()
+    except Exception as exc:  # noqa: BLE001 — sans détail, on garde les données ouvertes
+        print(f"Détail de l'offre {num} indisponible : {exc}")
+        return ""
+    morceaux = []
+    for titre, valeur in (("Missions", _html_en_texte(d.get("descriptionJob") or "")),
+                          ("Profil demandé", _html_en_texte(d.get("commentaireGeneral") or "")),
+                          ("Compétences", ", ".join(_libelles(d.get("competencies")))),
+                          ("Certifications", ", ".join(_libelles(d.get("certifications")))),
+                          ("Permis", d.get("permisConduireSimplified") or ", ".join(_libelles(d.get("permisConduire")))),
+                          ("Expérience", ", ".join(_libelles(d.get("experience")))),
+                          ("Études", ", ".join(_libelles(d.get("niveauxEtudes")) + _libelles(d.get("domainesEtudes")))),
+                          ("Langues", ", ".join(_libelles(d.get("langues"))))):
+        if valeur and str(valeur).strip():
+            morceaux.append(f"{titre} : {str(valeur).strip()}")
+    texte = "\n".join(morceaux)[:3000]
+    with _DETAILS_VERROU:
+        if len(_DETAILS) > 500:
+            for cle in sorted(_DETAILS, key=lambda k: _DETAILS[k][0])[:100]:
+                del _DETAILS[cle]
+        _DETAILS[num] = (time.time(), texte)
+    return texte
+
+
+def offre_complete(offre: dict) -> dict:
+    """L'offre avec le texte de l'annonce en tête de sa description."""
+    detail = detail_forem(offre)
+    if not detail:
+        return offre
+    return {**offre, "description": detail + "\n" + offre.get("description", ""), "detail": True}
+
+
+# Mots de liaison des phrases de l'IA (« certificat VCA », « maîtrise de SAP ») : ignorés
+MOTS_GENERIQUES = {m[:RACINE] for m in ("certificat", "certification", "diplome", "attestation", "brevet",
+                                        "maitrise", "savoir", "connaitre", "pratique", "utilisation",
+                                        "domaine", "realisation", "gestion", "base", "bases")}
+
+
+def _verifiable(phrase: str, texte: str, part: float) -> bool:
+    """La phrase de l'IA s'appuie-t-elle sur le texte ? (part des mots utiles retrouvés)"""
+    racines = set(_racines(phrase)) - MOTS_GENERIQUES
+    if not racines:
+        return True
+    connues = set(_racines(texte))
+    return sum(r in connues for r in racines) / len(racines) >= part
+
+
 def analyser_mots_cles(cv_texte: str, offre: dict) -> dict:
     cv = _sans_accents(cv_texte)
     texte_offre = _sans_accents(" ".join(
@@ -614,10 +705,11 @@ Lieu : {lieu}
 Détails : {description}
 
 Réponds UNIQUEMENT par un objet JSON, sans texte autour :
-{{"colle": ["2 à 4 points du CV qui correspondent à l'offre"],
-  "manque": ["0 à 3 éléments demandés absents du CV"],
+{{"colle": ["2 à 4 points RÉELLEMENT présents dans le CV et utiles pour cette offre"],
+  "manque": ["0 à 3 exigences ÉCRITES dans l'offre ci-dessus et absentes du CV"],
   "conseil": "une phrase concrète pour la candidature"}}
-Ne cite jamais le nom, l'adresse ou les coordonnées de la personne."""
+N'invente aucune exigence : si l'offre ne demande rien d'autre que ce que le CV contient,
+laisse "manque" vide. Ne cite jamais le nom, l'adresse ou les coordonnées de la personne."""
 
 
 def appeler_llm(prompt: str, en_json: bool = True, longueur: int = 250,
@@ -690,12 +782,15 @@ def detecter_moteur() -> str:
 
 
 def analyser_offre(cv_texte: str, offre: dict) -> dict:
+    offre = offre_complete(offre)
     mc = analyser_mots_cles(cv_texte, offre)
+    if not offre.get("detail"):
+        mc["note"] = ["Texte de l'annonce indisponible : analyse sur le titre et le métier seulement"] + mc["note"]
     if MOTEUR not in ("ollama", "claude"):
         return mc
     try:
         texte = appeler_llm(PROMPT.format(cv=cv_pour_llm(cv_texte), titre=offre["titre"],
-                                          lieu=offre["lieu"], description=offre["description"][:1500]))
+                                          lieu=offre["lieu"], description=offre["description"][:2000]))
         texte = texte.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         try:
             data = json.loads(texte)
@@ -707,8 +802,13 @@ def analyser_offre(cv_texte: str, offre: dict) -> dict:
         mc["note"] = ["Analyse IA indisponible, résultat par mots-clés"] + mc["note"]
         return mc
     # L'IA rédige ; la grille de mots-clés complète ce qu'elle aurait oublié
-    colle = [str(x) for x in data.get("colle", []) if str(x).strip()][:4] or mc["colle"]
-    manque = [str(x) for x in data.get("manque", []) if str(x).strip()][:3]
+    # Le petit modèle local invente parfois : on écarte ce qui ne se retrouve pas dans
+    # le CV (« ce qui colle ») ou dans le texte de l'offre (« demandé, absent »).
+    texte_offre = " ".join(offre.get(k, "") for k in ("titre", "metier", "description"))
+    colle = [str(x) for x in data.get("colle", [])
+             if str(x).strip() and _verifiable(str(x), cv_texte, 0.5)][:4] or mc["colle"]
+    manque = [str(x) for x in data.get("manque", [])
+              if str(x).strip() and _verifiable(str(x), texte_offre, 0.6)][:3]
     for x in mc["manque"]:
         if len(manque) < 4 and not any(_sans_accents(x.split()[0]) in _sans_accents(m) for m in manque):
             manque.append(x)
@@ -918,7 +1018,7 @@ def _lettre_modele(cv_texte: str, offre: dict) -> str:
 # Lettre courte et lecture allégée : sur un Raspberry Pi, chaque mot écrit par l'IA
 # prend environ 0,2 s. Le texte est envoyé à la page au fur et à mesure.
 LETTRE_LONGUEUR = 450          # tokens max de la réponse (~200 mots)
-LETTRE_DESCRIPTION = 1000      # caractères de l'offre lus par l'IA
+LETTRE_DESCRIPTION = 1200      # caractères de l'offre lus par l'IA (missions et profil en tête)
 
 
 def _flux_ollama(prompt: str, longueur: int, temperature: float, contexte: int):
@@ -946,6 +1046,7 @@ def flux_lettre(cv_texte: str, offre: dict):
     def ligne(obj):
         return json.dumps(obj, ensure_ascii=False) + "\n"
 
+    offre = offre_complete(offre)
     coord = extraire_coordonnees(cv_texte)
     nom = coord.get("nom")
     entete = _entete_lettre(offre, coord)

@@ -46,6 +46,17 @@ stocké dans `/etc/caddy/duckdns.env`), sans les ports 80/443. CV Matcher repass
 `HOST=127.0.0.1` : il n'est plus joignable qu'en HTTPS. Sur la box, rediriger le port TCP
 8443 vers le Raspberry. Adresse : `https://ton-nom.duckdns.org:8443`.
 
+## Appli Android (Obtainium)
+
+`android/` contient une appli qui affiche le site en plein écran, avec le choix du CV
+(fichier PDF ou photo prise avec l'appareil photo), la position du téléphone, et les offres
+du Forem ouvertes dans le navigateur. Le site se met à jour tout seul ; l'APK n'est
+recompilé que quand `android/` change (GitHub Actions publie alors une Release `v1.0.N`).
+
+- Clé de signature, **une seule fois** : `powershell -ExecutionPolicy Bypass -File android\creer_cle.ps1`
+  (clé rangée dans `%USERPROFILE%\cles-android\`, à sauvegarder avec son mot de passe).
+- Sur le téléphone : Obtainium → Ajouter → `https://github.com/on4xav/cvmatcher`.
+
 `BE.txt` (codes postaux belges, [GeoNames](https://www.geonames.org/), CC BY 4.0) est inclus.
 Les offres sont téléchargées automatiquement au premier démarrage (`offres_cache.json`).
 

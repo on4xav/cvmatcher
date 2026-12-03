@@ -45,6 +45,12 @@ main() {
         "$DIR/deploy/installer.sh" --unites
     fi
 
+    # Seule l'appli Android (ou la compilation GitHub) a changé : le site n'a pas à redémarrer
+    if ! grep -qvE '^(android/|\.github/)' <<<"$changes"; then
+        echo "Changements limités à l'appli Android : pas de redémarrage."
+        return 0
+    fi
+
     systemctl restart cvmatcher.service
     echo "CV Matcher redémarré."
 }

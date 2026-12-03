@@ -4,6 +4,7 @@
 #
 #   sudo deploy/https.sh ton-nom.duckdns.org          (port 8443 par défaut)
 #   sudo deploy/https.sh ton-nom.duckdns.org 9443     (autre port)
+#   sudo deploy/https.sh ton-nom.duckdns.org --nouveau-jeton   (changer le jeton)
 #
 # Le certificat est obtenu par « validation DNS » avec le jeton DuckDNS :
 # pas besoin des ports 80 ni 443. Le jeton est demandé au clavier la première
@@ -13,8 +14,13 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
-DOMAINE="${1:-}"
-PORT="${2:-8443}"
+NOUVEAU_JETON=0
+ARGS=()
+for a in "$@"; do
+    if [ "$a" = "--nouveau-jeton" ]; then NOUVEAU_JETON=1; else ARGS+=("$a"); fi
+done
+DOMAINE="${ARGS[0]:-}"
+PORT="${ARGS[1]:-8443}"
 
 if [ "$(id -u)" -ne 0 ]; then echo "À lancer avec sudo : sudo $0 ton-nom.duckdns.org" >&2; exit 1; fi
 if [[ ! "$DOMAINE" =~ ^[a-z0-9-]+\.duckdns\.org$ ]]; then
@@ -49,7 +55,7 @@ if ! caddy list-modules 2>/dev/null | grep -q '^dns.providers.duckdns$'; then
 fi
 
 echo "== 3/5 Jeton DuckDNS"
-if [ ! -s /etc/caddy/duckdns.env ]; then
+if [ ! -s /etc/caddy/duckdns.env ] || [ "$NOUVEAU_JETON" = 1 ]; then
     echo "Colle ton jeton DuckDNS (en haut de la page duckdns.org après connexion)."
     read -rsp "Jeton (rien ne s'affiche) : " JETON; echo
     [[ "$JETON" =~ ^[0-9a-f-]{36}$ ]] || { echo "Ce jeton n'a pas le bon format." >&2; exit 1; }
@@ -60,9 +66,13 @@ else
     echo "Jeton déjà enregistré (/etc/caddy/duckdns.env)."
 fi
 mkdir -p /etc/systemd/system/caddy.service.d
+# Le service Caddy de Debian démarre avec « --environ », qui écrit toutes les
+# variables (donc le jeton !) dans le journal. On le relance sans cette option.
 cat > /etc/systemd/system/caddy.service.d/duckdns.conf <<'EOT'
 [Service]
 EnvironmentFile=/etc/caddy/duckdns.env
+ExecStart=
+ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile
 EOT
 
 echo "== 4/5 Configuration de Caddy"

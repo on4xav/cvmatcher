@@ -714,7 +714,28 @@ def analyser_offre(cv_texte: str, offre: dict) -> dict:
 MOTEUR = detecter_moteur()
 MOTEUR_LIBELLE = {"ollama": f"IA locale ({OLLAMA_MODEL})", "claude": f"IA Claude ({CLAUDE_MODEL})"
                   }.get(MOTEUR, "par mots-clés (sans IA)")
+
+
+def lire_version() -> str:
+    """Numéro de version tiré de git : nombre de commits (augmente à chaque mise à jour),
+    date et identifiant court du commit. Ex. « 4 du 03/12/2026 (f565f21) »."""
+    import subprocess
+    if os.environ.get("APP_VERSION"):
+        return os.environ["APP_VERSION"]
+    try:
+        def git(*args):
+            return subprocess.run(["git", "-C", str(BASE_DIR), *args], capture_output=True,
+                                  text=True, timeout=5, check=True).stdout.strip()
+        numero = git("rev-list", "--count", "HEAD")
+        ident, date = git("log", "-1", "--format=%h %cd", "--date=format:%d/%m/%Y").split(" ", 1)
+        return f"{numero} du {date} ({ident})"
+    except Exception:  # noqa: BLE001 — pas de git : on n'empêche pas le démarrage
+        return "inconnue"
+
+
+VERSION = lire_version()
 print("=" * 60)
+print(f"  CV Matcher version {VERSION}")
 print(f"  Moteur d'analyse détaillée : {MOTEUR_LIBELLE}")
 print("=" * 60)
 
@@ -725,7 +746,7 @@ print("=" * 60)
 @app.route("/")
 def accueil():
     return render_template_string(PAGE, backend=MOTEUR, ttl=SESSION_TTL_MIN, synchro=texte_synchro(),
-                                  moteur=MOTEUR_LIBELLE,
+                                  moteur=MOTEUR_LIBELLE, version=VERSION,
                                   attente={"ollama": "(1 à 3 minutes)", "claude": "(quelques secondes)"}
                                   .get(MOTEUR, ""))
 
@@ -1072,7 +1093,8 @@ PAGE = r"""<!doctype html>
     </form>
     <p class="petit">Offres : open data du Forem (ODWB). Pour postuler, vous êtes redirigé vers le site du Forem.<br>
       <strong>{{ synchro }}</strong><br>
-      Analyse détaillée : {{ moteur }}</p>
+      Analyse détaillée : {{ moteur }}<br>
+      Version {{ version }}</p>
   </section>
 
   <section id="ecran-resultats" class="cache">

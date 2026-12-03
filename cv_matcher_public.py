@@ -1030,6 +1030,11 @@ PAGE = r"""<!doctype html>
 <meta name="theme-color" content="#0B5E57">
 <link rel="icon" type="image/png" sizes="192x192" href="static/icone-192.png">
 <link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+<!-- iPhone / iPad : appli plein écran une fois ajoutée à l'écran d'accueil -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="CV Matcher">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
@@ -1104,6 +1109,15 @@ PAGE = r"""<!doctype html>
     </div>
     <p id="bloc-installer" class="cache" style="margin-top:12px">
       <button type="button" class="btn btn-contour" id="installer">Installer l'appli sur ce téléphone</button></p>
+    <p id="aide-ios" class="bandeau cache" style="margin-top:12px">
+      <button type="button" id="fermer-aide-ios" aria-label="Masquer cette aide"
+              style="float:right;margin:-6px -4px 0 8px;border:none;background:none;font-size:1.4rem;line-height:1;cursor:pointer;color:inherit">×</button>
+      <strong>Installer l'appli sur cet appareil :</strong> touchez le bouton
+      <strong>Partager</strong>
+      <svg width="16" height="18" viewBox="0 0 16 18" aria-hidden="true" style="vertical-align:-3px">
+        <path d="M8 1v11M4 5l4-4 4 4M3 8H1.5v9h13V8H13" fill="none" stroke="currentColor"
+              stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      puis <strong>« Sur l'écran d'accueil »</strong>.</p>
 
     <form id="formulaire">
       <div class="carte">
@@ -1439,6 +1453,20 @@ $('installer').addEventListener('click', async () => {
   invitation = null; $('bloc-installer').classList.add('cache');
 });
 window.addEventListener('appinstalled', () => $('bloc-installer').classList.add('cache'));
+
+// iPhone / iPad : pas de bouton d'installation possible (Apple ne le permet pas),
+// on explique le geste « Partager -> Sur l'écran d'accueil » tant que l'appli n'est pas installée.
+const estIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+               (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);   // iPad récent
+const dejaInstallee = window.navigator.standalone === true ||
+                      window.matchMedia('(display-mode: standalone)').matches;
+let aideMasquee = false;
+try { aideMasquee = localStorage.getItem('cvm-aide-ios') === 'masquee'; } catch (_) {}
+if (estIOS && !dejaInstallee && !aideMasquee) $('aide-ios').classList.remove('cache');
+$('fermer-aide-ios').addEventListener('click', () => {
+  $('aide-ios').classList.add('cache');
+  try { localStorage.setItem('cvm-aide-ios', 'masquee'); } catch (_) {}
+});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
 </body>

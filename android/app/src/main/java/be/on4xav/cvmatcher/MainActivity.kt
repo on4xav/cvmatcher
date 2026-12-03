@@ -242,6 +242,7 @@ class MainActivity : AppCompatActivity() {
             <p>Vérifiez votre connexion Internet, puis réessayez.</p>
             <p><a href="${adresse}" style="display:inline-block;background:#0B5E57;color:#fff;
                padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:bold">Réessayer</a></p>
+            <p style="color:#4A5563;font-size:.85rem;margin-top:40px">Appli version ${BuildConfig.VERSION_NAME}</p>
             </body></html>""".trimIndent()
         web.loadDataWithBaseURL(adresse.toString(), page, "text/html", "utf-8", null)
     }

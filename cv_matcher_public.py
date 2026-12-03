@@ -1,0 +1,1263 @@
+#!/usr/bin/env python3
+"""
+cv_matcher_public.py — Version publique du CV Matcher, pour tous les demandeurs d'emploi.
+
+Principe "zéro stockage" :
+  - le PDF du CV est lu en mémoire vive (jamais écrit sur disque), seul son
+    texte est gardé, dans un cache en RAM lié à la session du navigateur ;
+  - à la fermeture de la page, le navigateur demande l'effacement du cache ;
+  - filet de sécurité : toute session inactive depuis SESSION_TTL_MIN minutes
+    est effacée automatiquement (onglet planté, téléphone en veille...).
+
+Offres : open data officiel du Forem (portail ODWB), filtrées par distance.
+Classement : similarité de texte (TF-IDF), rapide et local.
+Analyse détaillée d'une offre (à la demande), selon LLM_BACKEND :
+  - auto (défaut)     -> IA locale Ollama si elle répond et que le modèle est
+                         installé, sinon mots-clés. Le choix s'affiche au démarrage.
+  - motscles          -> comparaison des exigences repérées (permis, VCA, langues,
+                         diplômes, compétences techniques...) : instantané, sans IA,
+                         tout reste sur le serveur. Tourne sur un VPS de 2 Go.
+  - ollama            -> modèle local (OLLAMA_MODEL, défaut qwen2.5:3b)
+  - claude            -> API Claude (le texte du CV est alors envoyé à Anthropic,
+                         la page l'annonce automatiquement)
+
+Installation (dans /opt/cvmatcher) :
+    python3 -m venv venv
+    venv/bin/pip install flask requests pdfplumber scikit-learn gunicorn
+    # table des codes postaux belges (GeoNames), une seule fois :
+    wget https://download.geonames.org/export/zip/BE.zip && unzip BE.zip BE.txt
+
+Lancement manuel :
+    venv/bin/python cv_matcher_public.py
+    -> écoute sur 127.0.0.1:8001, publié par Apache (HTTPS)
+    Test sur le réseau local (ex. Raspberry Pi) : HOST=0.0.0.0 venv/bin/python cv_matcher_public.py
+
+Plus tard avec gunicorn : UN SEUL processus (le cache est en mémoire de ce processus)
+    venv/bin/gunicorn -w 1 --threads 8 -b 127.0.0.1:8001 --timeout 300 cv_matcher_public:app
+"""
+
+import io
+import json
+import math
+import os
+import re
+import secrets
+import threading
+import time
+from pathlib import Path
+
+import requests
+from flask import Flask, Request, jsonify, make_response, render_template_string, request
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+import pdfplumber
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+
+# ============================================================================
+# Configuration
+# ============================================================================
+BASE_DIR = Path(__file__).parent
+POSTCODES_FILE = Path(os.environ.get("POSTCODES_FILE", BASE_DIR / "BE.txt"))
+
+SESSION_TTL_MIN = int(os.environ.get("SESSION_TTL_MIN", "20"))
+MAX_CV_MO = 5
+MAX_ANALYSES_PAR_SESSION = int(os.environ.get("MAX_ANALYSES", "10"))
+NB_CHOIX = (30, 50, 100)          # nombre d'offres affichées, au choix de la personne
+# Similarité de texte (0 à 1) considérée comme une correspondance « pleine ».
+# À ajuster après quelques essais réels si les pourcentages semblent trop hauts ou trop bas.
+SCORE_REF = float(os.environ.get("SCORE_REF", "0.30"))
+
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8001"))
+
+# "auto" (défaut) : utilise l'IA locale (Ollama) si elle répond et que le modèle
+# est installé, sinon l'analyse par mots-clés. Le choix est affiché au démarrage.
+LLM_BACKEND = os.environ.get("LLM_BACKEND", "auto").lower()
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
+
+ODWB_URL = "https://www.odwb.be/api/explore/v2.1/catalog/datasets/offres-d-emploi-forem/records"
+
+COOKIE = "cvm_sid"
+
+
+# ============================================================================
+# Upload 100 % en mémoire
+# ============================================================================
+class RequeteEnMemoire(Request):
+    """Par défaut, Werkzeug écrit sur disque (fichier temporaire) les fichiers
+    envoyés de plus de 500 Ko. On force ici un tampon en RAM : le PDF ne
+    touche jamais le disque du serveur."""
+
+    def _get_file_stream(self, total_content_length, content_type, filename=None, content_length=None):
+        return io.BytesIO()
+
+
+app = Flask(__name__)
+app.request_class = RequeteEnMemoire
+app.config["MAX_CONTENT_LENGTH"] = MAX_CV_MO * 1024 * 1024
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+
+# ============================================================================
+# Cache des sessions (RAM uniquement)
+# ============================================================================
+SESSIONS: dict[str, dict] = {}
+VERROU = threading.Lock()
+
+
+def session_courante() -> dict | None:
+    sid = request.cookies.get(COOKIE)
+    with VERROU:
+        s = SESSIONS.get(sid) if sid else None
+        if s:
+            s["vu"] = time.time()
+        return s
+
+
+def effacer_session(sid: str | None):
+    if not sid:
+        return
+    with VERROU:
+        SESSIONS.pop(sid, None)
+
+
+def nettoyeur():
+    """Efface toutes les minutes les sessions inactives."""
+    while True:
+        limite = time.time() - SESSION_TTL_MIN * 60
+        with VERROU:
+            for sid in [k for k, v in SESSIONS.items() if v["vu"] < limite]:
+                del SESSIONS[sid]
+        time.sleep(60)
+
+
+threading.Thread(target=nettoyeur, daemon=True).start()
+
+
+# ============================================================================
+# Codes postaux belges (GeoNames, chargés une fois en mémoire)
+# ============================================================================
+def charger_codes_postaux() -> list[dict]:
+    lieux = []
+    if not POSTCODES_FILE.exists():
+        print(f"ATTENTION : {POSTCODES_FILE} introuvable, la recherche par code postal sera indisponible.")
+        return lieux
+    for ligne in POSTCODES_FILE.read_text(encoding="utf-8").splitlines():
+        c = ligne.split("\t")
+        if len(c) >= 11 and c[9] and c[10]:
+            lieux.append({"cp": c[1], "nom": c[2], "lat": float(c[9]), "lon": float(c[10])})
+    print(f"{len(lieux)} localités belges chargées.")
+    return lieux
+
+
+LIEUX = charger_codes_postaux()
+
+
+def _normaliser(txt: str) -> str:
+    import unicodedata
+    txt = unicodedata.normalize("NFD", txt.lower())
+    return "".join(ch for ch in txt if unicodedata.category(ch) != "Mn").strip()
+
+
+def chercher_lieu(saisie: str) -> dict | None:
+    """Accepte '4141', '4141 Louveigné' ou 'Louveigné'."""
+    saisie = saisie.strip()
+    cp = re.search(r"\b(\d{4})\b", saisie)
+    if cp:
+        for l in LIEUX:
+            if l["cp"] == cp.group(1):
+                return l
+    nom = _normaliser(re.sub(r"\d", "", saisie))
+    if nom:
+        for l in LIEUX:
+            if _normaliser(l["nom"]) == nom:
+                return l
+        for l in LIEUX:
+            if _normaliser(l["nom"]).startswith(nom):
+                return l
+    return None
+
+
+def distance_km(lat1, lon1, lat2, lon2) -> float:
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin(math.radians(lat2 - lat1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def lieu_le_plus_proche(lat: float, lon: float) -> dict | None:
+    if not LIEUX:
+        return None
+    return min(LIEUX, key=lambda l: (l["lat"] - lat) ** 2 + (l["lon"] - lon) ** 2)
+
+
+# ============================================================================
+# Offres du Forem (open data ODWB)
+# ============================================================================
+# Pour ne pas dépasser le quota gratuit de l'API (erreur 429), on télécharge
+# TOUTES les offres en un seul appel ("export") quelques fois par jour, et on
+# filtre ensuite localement. Les offres sont des données publiques, pas des
+# données personnelles : on peut les garder dans un fichier.
+ODWB_EXPORT_URL = ODWB_URL.rsplit("/records", 1)[0] + "/exports/json"
+ODWB_APIKEY = os.environ.get("ODWB_APIKEY")  # facultatif : compte gratuit odwb.be = quota plus large
+OFFRES_FICHIER = Path(os.environ.get("OFFRES_FICHIER", BASE_DIR / "offres_cache.json"))
+OFFRES_MAJ_HEURES = float(os.environ.get("OFFRES_MAJ_HEURES", "6"))
+
+OFFRES: list[dict] = []
+OFFRES_MAJ: float = 0.0
+
+
+def _convertir(rec: dict) -> dict | None:
+    titre = rec.get("titreoffre")
+    if not titre:
+        return None
+
+    def _txt(champ):
+        v = rec.get(champ)
+        return ", ".join(str(x) for x in v) if isinstance(v, list) else (str(v) if v else "")
+
+    # Une offre peut avoir plusieurs lieux de travail : on garde chaque point
+    # avec le nom de sa localité (les deux listes du Forem sont dans le même ordre).
+    points = rec.get("lieuxtravailgeo") or []
+    if isinstance(points, dict):
+        points = [points]
+    noms = rec.get("lieuxtravaillocalite") or []
+    if not isinstance(noms, list):
+        noms = [noms]
+    geo = []
+    for k, g in enumerate(points):
+        if isinstance(g, dict) and g.get("lat") is not None and g.get("lon") is not None:
+            nom = str(noms[k]) if len(noms) == len(points) else ""
+            geo.append((float(g["lat"]), float(g["lon"]), nom))
+    if not geo:
+        return None  # sans localisation, impossible de filtrer par distance
+
+    description = " | ".join(x for x in [
+        _txt("metier"), _txt("secteurs"), _txt("typecontrat"), _txt("regimetravail"),
+        _txt("niveauxetudes"), _txt("langues"), _txt("experiencerequise"),
+        _txt("descriptionoffre"),
+    ] if x)
+    return {
+        "titre": titre,
+        "metier": _txt("metier"),
+        "lieu": _txt("lieuxtravaillocalite"),
+        "geo": geo,
+        "contrat": _txt("typecontrat"),
+        "employeur": _txt("nomemployeur"),
+        "lien": rec.get("url"),
+        "description": description[:4000],
+        "langues": _txt("langues"),
+        "etudes": _txt("niveauxetudes"),
+        "experience": _txt("experiencerequise"),
+        "regime": _txt("regimetravail"),
+    }
+
+
+def _charger_fichier_offres():
+    global OFFRES, OFFRES_MAJ
+    if OFFRES_FICHIER.exists():
+        brut = json.loads(OFFRES_FICHIER.read_text(encoding="utf-8"))
+        OFFRES = [o for o in (_convertir(r) for r in brut) if o]
+        OFFRES_MAJ = OFFRES_FICHIER.stat().st_mtime
+        print(f"{len(OFFRES)} offres chargées depuis {OFFRES_FICHIER.name} "
+              f"(mise à jour : {time.strftime('%d/%m %H:%M', time.localtime(OFFRES_MAJ))})")
+
+
+def telecharger_offres() -> bool:
+    """Télécharge l'export complet. En cas d'échec (quota, réseau), on garde
+    les offres déjà en mémoire."""
+    headers = {"Authorization": f"Apikey {ODWB_APIKEY}"} if ODWB_APIKEY else {}
+    temporaire = OFFRES_FICHIER.with_suffix(".tmp")
+    try:
+        print("Téléchargement des offres du Forem (export complet)...")
+        with requests.get(ODWB_EXPORT_URL, headers=headers, stream=True, timeout=(15, 300)) as r:
+            if r.status_code == 429:
+                print("Quota ODWB atteint (429) : on garde les offres actuelles, nouvel essai plus tard.")
+                return False
+            r.raise_for_status()
+            with open(temporaire, "wb") as f:
+                for bloc in r.iter_content(1024 * 256):
+                    f.write(bloc)
+        json.loads(temporaire.read_text(encoding="utf-8"))  # vérifie que le fichier est complet
+        temporaire.replace(OFFRES_FICHIER)
+        _charger_fichier_offres()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"Échec du téléchargement des offres : {exc}")
+        temporaire.unlink(missing_ok=True)
+        return False
+
+
+def mise_a_jour_offres_en_boucle():
+    _charger_fichier_offres()
+    while True:
+        age_h = (time.time() - OFFRES_MAJ) / 3600 if OFFRES_MAJ else 1e9
+        if age_h >= OFFRES_MAJ_HEURES:
+            ok = telecharger_offres()
+            time.sleep(60 if ok else 30 * 60)  # en cas d'échec : réessai dans 30 min
+        else:
+            time.sleep(10 * 60)
+
+
+threading.Thread(target=mise_a_jour_offres_en_boucle, daemon=True).start()
+
+
+def texte_synchro() -> str:
+    if not OFFRES_MAJ:
+        return "Offres en cours de chargement…"
+    quand = time.strftime("%d/%m/%Y à %H:%M", time.localtime(OFFRES_MAJ))
+    nb = f"{len(OFFRES):,}".replace(",", " ")
+    return f"{nb} offres · dernière mise à jour le {quand}"
+
+
+def recuperer_offres(lat: float, lon: float, rayon_km: int, mots_cles: str = "") -> list[dict]:
+    if not OFFRES:
+        raise RuntimeError("Les offres ne sont pas encore chargées.")
+    mots = [_normaliser(m) for m in mots_cles.split() if m.strip()]
+    resultat = []
+    for o in OFFRES:
+        km, pos = min((distance_km(lat, lon, g[0], g[1]), g) for g in o["geo"])
+        if km > rayon_km:
+            continue
+        if mots:
+            texte = _normaliser(o["titre"] + " " + o["description"])
+            if not all(m in texte for m in mots):
+                continue
+        copie = {k: v for k, v in o.items() if k != "geo"}
+        # On affiche la localité qui a servi au calcul de distance, pas la première de la liste
+        autres = len(o["geo"]) - 1
+        if pos[2]:
+            copie["lieu"] = pos[2] + (f" (+ {autres} autre{'s' if autres > 1 else ''} lieu{'x' if autres > 1 else ''})"
+                                      if autres else "")
+        copie["km"] = round(km)
+        copie["pos"] = [round(pos[0], 4), round(pos[1], 4)]  # lieu de travail, pour la carte
+        resultat.append(copie)
+    return resultat
+
+
+# ============================================================================
+# Classement local (TF-IDF)
+# ============================================================================
+# Mots qui ne disent rien du métier : grammaire, rubriques de CV, qualités
+# passe-partout, mots d'annonce. Ils créaient des points communs avec
+# n'importe quelle offre (faux positifs).
+MOTS_VIDES = set("""
+au aux avec ce ces cet cette dans de des du elle en et eux il ils je la le les leur leurs lui ma mais me
+mes moi mon ne nos notre nous on ou par pas pour qu que qui sa se ses son sur ta te tes toi ton tu un une
+vos votre vous ete etre meme avoir fait est sont ont tout tous toute toutes plus tres bien aussi ainsi dont
+cdi cdd temps plein partiel heures semaine mois ans annee annees janvier fevrier mars avril mai juin juillet
+aout septembre octobre novembre decembre aujourd hui depuis present actuel
+curriculum vitae profil experience experiences professionnelle professionnelles professionnel formation
+formations competence competences langue langues loisir loisirs interet interets centres information
+informations personnelle personnelles coordonnee coordonnees contact adresse telephone mail email gsm
+date naissance nationalite belge belgique etat civil celibataire marie permis references disponible
+disponibilite immediate niveau notions bonne bonnes tres connaissance connaissances maitrise
+rigoureux rigoureuse dynamique motive motivee motivation serieux serieuse autonome autonomie polyvalent
+polyvalente ponctuel ponctuelle organise organisee sens esprit equipe travail travailler capacite
+capacites qualite qualites aptitude aptitudes souriant souriante flexible flexibilite responsable
+responsabilite responsabilites communication relationnel relationnelle ecoute curieux curieuse
+societe entreprise emploi poste offre candidat candidate candidature recherche recherchons
+mission missions tache taches fonction fonctions secteur secteurs regime contrat salaire avantages
+wallonie bruxelles liege namur charleroi mons verviers
+""".split())
+
+RACINE = 7  # on ne garde que le début des mots : « électricien » ≈ « électricité » (electri)
+
+
+def _racines(texte: str) -> list[str]:
+    mots = re.findall(r"[a-z]{3,}", _sans_accents(texte))
+    return [m[:RACINE] for m in mots if m not in MOTS_VIDES]
+
+
+def nettoyer_cv(cv_texte: str) -> str:
+    """Retire du CV ce qui n'est pas du métier : e-mails, liens, téléphones,
+    adresses, dates. Le texte complet reste utilisé pour les exigences."""
+    t = re.sub(r"\S+@\S+|https?://\S+|www\.\S+", " ", cv_texte)
+    t = re.sub(r"(\+?\d[\d ./-]{7,}\d)", " ", t)                       # téléphones, périodes de dates
+    t = re.sub(r"^\s*(B-)?\d{4}\s+[A-ZÉÈ][\w' -]{1,30}\s*$", " ", t, flags=re.M)   # « 4141 Louveigné »
+    t = re.sub(r"^\s*(rue|avenue|av\.|chauss[ée]e|place|chemin|boulevard|bd|clos|all[ée]e|route|quai)\b.*$",
+               " ", t, flags=re.M | re.I)                               # lignes d'adresse
+    return t
+
+
+def _vectoriseur() -> TfidfVectorizer:
+    return TfidfVectorizer(tokenizer=_racines, preprocessor=None, lowercase=False,
+                           token_pattern=None, sublinear_tf=True)
+
+
+def classer(cv_texte: str, offres: list[dict], limite: int = 30) -> list[dict]:
+    """Pourcentage de correspondance, combinaison de trois mesures :
+       - MÉTIER (50 %) : le titre et le métier de l'offre se retrouvent-ils dans le CV ?
+       - VOCABULAIRE (25 %) : proximité de l'ensemble du texte de l'offre et du CV ;
+       - EXIGENCES (25 %) : part des exigences de l'offre présentes dans le CV,
+         les compétences techniques comptant plus que les exigences génériques
+         (permis B, langues, Excel, diplôme...).
+    Si le métier n'a aucun point commun avec le CV, le score est plafonné à 30 %.
+    C'est une estimation indicative, pas une note officielle."""
+    if not offres:
+        return []
+    cv_propre = nettoyer_cv(cv_texte)
+    vect = _vectoriseur()
+    textes_metier = [o["titre"] + " " + o.get("metier", "") for o in offres]
+    textes_complets = [o["titre"] + " " + o["description"] for o in offres]
+    vect.fit([cv_propre] + textes_complets)
+    v_cv = vect.transform([cv_propre])
+    sim_metier = cosine_similarity(v_cv, vect.transform(textes_metier)).ravel()
+    sim_texte = cosine_similarity(v_cv, vect.transform(textes_complets)).ravel()
+    racines_cv = set(_racines(cv_propre))
+
+    for i, (o, sm, st) in enumerate(zip(offres, sim_metier, sim_texte)):
+        metier = min(1.0, float(sm) / (SCORE_REF * 1.5))
+        texte = min(1.0, float(st) / SCORE_REF)
+        mc = analyser_mots_cles(cv_texte, o)
+        poids_total = sum(POIDS.get(x, 1.0) for x in mc["colle"] + mc["manque"])
+        if poids_total:
+            exig = sum(POIDS.get(x, 1.0) for x in mc["colle"]) / poids_total
+            pct = 0.5 * metier + 0.25 * texte + 0.25 * exig
+        else:
+            pct = 0.65 * metier + 0.35 * texte
+        communs_metier = racines_cv & set(_racines(textes_metier[i]))
+        if not communs_metier:
+            pct = min(pct, 0.30)
+        o["pct"] = max(1, min(99, round(pct * 100)))
+        o["niveau"] = 3 if o["pct"] >= 60 else 2 if o["pct"] >= 35 else 1
+        o["pourquoi"] = _expliquer(racines_cv, o, mc)
+    return sorted(offres, key=lambda o: o["pct"], reverse=True)[:limite]
+
+
+def _expliquer(racines_cv: set, offre: dict, mc: dict) -> str:
+    """Les mots de l'offre retrouvés dans le CV, sous leur forme lisible."""
+    vus, mots = set(), []
+    for mot in re.findall(r"[A-Za-zÀ-ÿ]{3,}", offre["titre"] + " " + offre["description"]):
+        r = _sans_accents(mot)[:RACINE]
+        if _sans_accents(mot) in MOTS_VIDES or r in vus or r not in racines_cv:
+            continue
+        vus.add(r)
+        mots.append(mot.lower())
+    morceaux = []
+    if mots:
+        morceaux.append("Mots en commun : " + ", ".join(mots[:6]))
+    if mc["colle"]:
+        morceaux.append("exigences présentes : " + ", ".join(mc["colle"][:4]))
+    if mc["manque"]:
+        morceaux.append("absentes : " + ", ".join(mc["manque"][:3]))
+    return " · ".join(morceaux) or "Peu de points communs avec votre CV."
+
+
+# ============================================================================
+# Analyse détaillée par mots-clés (sans IA, instantanée)
+# ============================================================================
+# (libellé affiché, motifs recherchés dans le texte sans accents ni majuscules)
+EXIGENCES = [
+    ("Permis C (poids lourd)", [r"permis c\b", r"permis ce\b", r"poids lourds?"]),
+    ("Permis D (bus)", [r"permis d\b"]),
+    ("Permis B", [r"permis b\b", r"permis de conduire"]),
+    ("Permis cariste", [r"cariste", r"chariot elevateur", r"elevateur a fourche"]),
+    ("VCA (sécurité)", [r"\bvca\b"]),
+    ("BA4 / BA5 (habilitation électrique)", [r"\bba ?4\b", r"\bba ?5\b", r"habilitation electrique"]),
+    ("Électricité", [r"electricit", r"electricien"]),
+    ("Électronique", [r"electroni"]),
+    ("Automates (PLC)", [r"\bplc\b", r"automate", r"\bs7\b", r"tia portal"]),
+    ("Mécanique", [r"mecani"]),
+    ("Hydraulique / pneumatique", [r"hydrauli", r"pneumati"]),
+    ("Soudure", [r"soudure", r"soudeur", r"souder"]),
+    ("Maintenance", [r"maintenance", r"depannage", r"entretien technique"]),
+    ("Informatique / réseaux", [r"informati", r"reseaux? informatique", r"\bcisco\b", r"\btcp"]),
+    ("Excel / bureautique", [r"\bexcel\b", r"bureautique", r"\bms office\b", r"\bword\b"]),
+    ("SAP", [r"\bsap\b"]),
+    ("DAO / CAO (AutoCAD...)", [r"autocad", r"\bdao\b", r"\bcao\b", r"solidworks"]),
+    ("Encadrement d'équipe", [r"chef d.?equipe", r"encadrement", r"responsable d.?equipe", r"management d.?equipe"]),
+    ("Accueil / service client", [r"service client", r"accueil (de la |des )?client", r"relation client",
+                                  r"\bhote(sse)? d.?accueil"]),
+    # « service après-vente » ne veut pas dire « vente »
+    ("Vente", [r"(?<!apres[- ])(?<!apres)\bvente\b", r"\bvendeu(r|se)",
+               r"(?<!centre )(?<!centres )\bcommercia(l|le|ux)\b"]),
+    ("Comptabilité", [r"comptab"]),
+    ("Néerlandais", [r"neerlandais", r"flamand"]),
+    ("Anglais", [r"anglais"]),
+    ("Allemand", [r"allemand"]),
+    ("Bachelier / graduat", [r"bachelier", r"bachelor", r"graduat"]),
+    ("Master / ingénieur", [r"\bmaster\b", r"ingenieur"]),
+    ("CESS (secondaire supérieur)", [r"\bcess\b", r"secondaire superieur"]),
+]
+
+# Poids dans le pourcentage : les exigences génériques (que presque tout le
+# monde a ou que presque toutes les offres citent) comptent peu.
+POIDS = {
+    "Permis B": 0.3, "Excel / bureautique": 0.3, "Accueil / service client": 0.5,
+    "Anglais": 0.4, "Néerlandais": 0.5, "Allemand": 0.5,
+    "CESS (secondaire supérieur)": 0.3, "Bachelier / graduat": 0.5, "Master / ingénieur": 0.6,
+}
+LANGUES = {"Néerlandais", "Anglais", "Allemand"}
+# « notions d'anglais », « néerlandais : débutant »... ne valent pas une maîtrise
+FAIBLE = r"(notions?|debutant|scolaire|elementaire|base|basique|a1|a2|faible|peu)"
+
+CONDITIONS = [
+    ("Travail de nuit", [r"\bnuit\b"]),
+    ("Travail le week-end", [r"week.?end", r"samedi", r"dimanche"]),
+    ("Travail en pauses / équipes", [r"en pauses?", r"\b[23] ?x ?8\b", r"feu continu", r"horaires? variables?"]),
+    ("Déplacements", [r"deplacements?", r"itinerant", r"chez les clients"]),
+]
+
+
+def _sans_accents(txt: str) -> str:
+    import unicodedata
+    txt = unicodedata.normalize("NFD", (txt or "").lower())
+    return "".join(ch for ch in txt if unicodedata.category(ch) != "Mn")
+
+
+def _trouve(motifs: list[str], texte: str) -> bool:
+    return any(re.search(m, texte) for m in motifs)
+
+
+def _dans_cv(libelle: str, motifs: list[str], cv: str) -> bool:
+    if libelle not in LANGUES:
+        return _trouve(motifs, cv)
+    # Langue : présente ET pas accompagnée d'un niveau faible juste avant ou après
+    for m in motifs:
+        for t in re.finditer(m, cv):
+            autour = cv[max(0, t.start() - 25): t.end() + 25]
+            if not re.search(r"\b" + FAIBLE + r"\b", autour):
+                return True
+    return False
+
+
+def analyser_mots_cles(cv_texte: str, offre: dict) -> dict:
+    cv = _sans_accents(cv_texte)
+    texte_offre = _sans_accents(" ".join(
+        offre.get(k, "") for k in ("titre", "description", "langues", "etudes", "regime")))
+
+    colle, manque = [], []
+    for libelle, motifs in EXIGENCES:
+        if _trouve(motifs, texte_offre):
+            (colle if _dans_cv(libelle, motifs, cv) else manque).append(libelle)
+
+    note = [libelle for libelle, motifs in CONDITIONS if _trouve(motifs, texte_offre)]
+    if offre.get("experience"):
+        note.append(f"Expérience demandée : {offre['experience']}")
+    if offre.get("etudes"):
+        note.append(f"Niveau d'études : {offre['etudes']}")
+
+    if manque:
+        conseil = (f"Si vous avez « {manque[0]} » ou une expérience proche, indiquez-le clairement "
+                   "dans votre CV ou votre lettre : il n'apparaît pas dans le CV analysé.")
+    elif colle:
+        conseil = f"Votre profil couvre les exigences repérées : mettez « {colle[0]} » en avant dès le début de votre lettre."
+    else:
+        conseil = "Cette offre donne peu d'exigences détaillées : lisez l'annonce complète sur le site du Forem."
+
+    return {"colle": colle[:6], "manque": manque[:5], "note": note[:5], "conseil": conseil}
+
+
+# ============================================================================
+# Analyse détaillée par modèle de langage (optionnelle)
+# ============================================================================
+PROMPT = """Tu es conseiller emploi en Belgique. Compare ce CV à cette offre d'emploi.
+
+CV :
+---
+{cv}
+---
+
+Offre :
+Titre : {titre}
+Lieu : {lieu}
+Détails : {description}
+
+Réponds UNIQUEMENT par un objet JSON, sans texte autour :
+{{"colle": ["2 à 4 points du CV qui correspondent à l'offre"],
+  "manque": ["0 à 3 éléments demandés absents du CV"],
+  "conseil": "une phrase concrète pour la candidature"}}
+Ne cite jamais le nom, l'adresse ou les coordonnées de la personne."""
+
+
+def appeler_llm(prompt: str) -> str:
+    if MOTEUR == "claude":
+        if not ANTHROPIC_API_KEY:
+            raise RuntimeError("ANTHROPIC_API_KEY non défini")
+        r = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"},
+            json={"model": CLAUDE_MODEL, "max_tokens": 600,
+                  "messages": [{"role": "user", "content": prompt}]},
+            timeout=60,
+        )
+        r.raise_for_status()
+        return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
+    r = requests.post(
+        f"{OLLAMA_URL}/api/generate",
+        json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False, "format": "json",
+              "keep_alive": "30m",                      # garde le modèle chargé entre deux analyses
+              "options": {"temperature": 0.2,
+                          "num_predict": 250,           # réponse courte = beaucoup plus rapide
+                          "num_ctx": 2048}},
+        timeout=OLLAMA_TIMEOUT,
+    )
+    r.raise_for_status()
+    return r.json().get("response", "")
+
+
+# Un petit serveur (Raspberry Pi) lit lentement : on envoie au modèle local un
+# CV allégé (sans coordonnées ni rubriques) plutôt que le document entier.
+OLLAMA_CV_CARACTERES = int(os.environ.get("OLLAMA_CV_CARACTERES", "1800"))
+OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", "600"))
+
+
+def cv_pour_llm(cv_texte: str) -> str:
+    if MOTEUR == "claude":
+        return cv_texte[:6000]
+    texte = re.sub(r"\s+", " ", nettoyer_cv(cv_texte)).strip()
+    cv = _sans_accents(cv_texte)
+    acquis = [libelle for libelle, motifs in EXIGENCES if _dans_cv(libelle, motifs, cv)]
+    entete = ("Compétences repérées : " + ", ".join(acquis) + "\n") if acquis else ""
+    return entete + texte[:OLLAMA_CV_CARACTERES]
+
+
+def detecter_moteur() -> str:
+    """Décide au démarrage quel moteur sert au bouton « Analyser cette offre »."""
+    voulu = LLM_BACKEND
+    if voulu == "claude":
+        if ANTHROPIC_API_KEY:
+            return "claude"
+        print("  !! LLM_BACKEND=claude mais ANTHROPIC_API_KEY absente -> mots-clés")
+        return "motscles"
+    if voulu in ("auto", "ollama"):
+        try:
+            noms = [m.get("name", "") for m in
+                    requests.get(f"{OLLAMA_URL}/api/tags", timeout=3).json().get("models", [])]
+        except Exception:  # noqa: BLE001
+            print(f"  !! Ollama ne répond pas sur {OLLAMA_URL} (sudo systemctl start ollama ?)")
+            return "motscles"
+        if not any(n == OLLAMA_MODEL or n.split(":")[0] == OLLAMA_MODEL for n in noms):
+            print(f"  !! Modèle {OLLAMA_MODEL} non installé (ollama pull {OLLAMA_MODEL}). "
+                  f"Modèles présents : {', '.join(noms) or 'aucun'}")
+            return "motscles"
+        return "ollama"
+    return "motscles"
+
+
+def analyser_offre(cv_texte: str, offre: dict) -> dict:
+    mc = analyser_mots_cles(cv_texte, offre)
+    if MOTEUR not in ("ollama", "claude"):
+        return mc
+    try:
+        texte = appeler_llm(PROMPT.format(cv=cv_pour_llm(cv_texte), titre=offre["titre"],
+                                          lieu=offre["lieu"], description=offre["description"][:1500]))
+        texte = texte.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        try:
+            data = json.loads(texte)
+        except json.JSONDecodeError:
+            m = re.search(r"\{.*\}", texte, re.S)
+            data = json.loads(m.group(0)) if m else {}
+    except Exception as exc:  # noqa: BLE001 — l'IA en panne ne doit pas bloquer la personne
+        print(f"Erreur IA ({MOTEUR}) : {exc} -> analyse par mots-clés")
+        mc["note"] = ["Analyse IA indisponible, résultat par mots-clés"] + mc["note"]
+        return mc
+    # L'IA rédige ; la grille de mots-clés complète ce qu'elle aurait oublié
+    colle = [str(x) for x in data.get("colle", []) if str(x).strip()][:4] or mc["colle"]
+    manque = [str(x) for x in data.get("manque", []) if str(x).strip()][:3]
+    for x in mc["manque"]:
+        if len(manque) < 4 and not any(_sans_accents(x.split()[0]) in _sans_accents(m) for m in manque):
+            manque.append(x)
+    return {"colle": colle, "manque": manque, "note": mc["note"],
+            "conseil": str(data.get("conseil", "")) or mc["conseil"]}
+
+
+MOTEUR = detecter_moteur()
+MOTEUR_LIBELLE = {"ollama": f"IA locale ({OLLAMA_MODEL})", "claude": f"IA Claude ({CLAUDE_MODEL})"
+                  }.get(MOTEUR, "par mots-clés (sans IA)")
+print("=" * 60)
+print(f"  Moteur d'analyse détaillée : {MOTEUR_LIBELLE}")
+print("=" * 60)
+
+
+# ============================================================================
+# Routes
+# ============================================================================
+@app.route("/")
+def accueil():
+    return render_template_string(PAGE, backend=MOTEUR, ttl=SESSION_TTL_MIN, synchro=texte_synchro(),
+                                  moteur=MOTEUR_LIBELLE,
+                                  attente={"ollama": "(1 à 3 minutes)", "claude": "(quelques secondes)"}
+                                  .get(MOTEUR, ""))
+
+
+@app.route("/api/lieu")
+def api_lieu():
+    """Après géolocalisation du navigateur : renvoie la commune la plus proche."""
+    try:
+        lat, lon = float(request.args["lat"]), float(request.args["lon"])
+    except (KeyError, ValueError):
+        return jsonify(erreur="Coordonnées invalides"), 400
+    l = lieu_le_plus_proche(lat, lon)
+    return jsonify(lieu=f"{l['cp']} {l['nom']}" if l else "position détectée")
+
+
+# ============================================================================
+# Lecture du CV : texte du PDF, sinon reconnaissance de caractères (OCR)
+# ============================================================================
+# L'OCR utilise Tesseract (logiciel libre, local). Les images passent par un
+# tube (stdin/stdout) : rien n'est écrit sur le disque, rien ne sort du serveur.
+#   sudo apt install tesseract-ocr tesseract-ocr-fra
+import shutil
+import subprocess
+
+EXT_IMAGES = (".jpg", ".jpeg", ".png")
+OCR_PAGES_MAX = 3          # un CV scanné dépasse rarement 3 pages
+OCR_RESOLUTION = 250       # dpi : bon compromis lisibilité / vitesse sur un Raspberry Pi
+OCR_DISPONIBLE = shutil.which("tesseract") is not None
+
+
+def _langues_ocr() -> str:
+    if not OCR_DISPONIBLE:
+        return ""
+    try:
+        sortie = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, timeout=10).stdout
+        dispo = set(sortie.split()[1:]) if sortie else set()
+    except Exception:  # noqa: BLE001
+        return "eng"
+    voulues = [l for l in ("fra", "nld", "eng") if l in dispo]
+    if "fra" not in dispo:
+        print("ATTENTION : langue française de Tesseract absente -> sudo apt install tesseract-ocr-fra")
+    return "+".join(voulues) or "eng"
+
+
+OCR_LANGUES = _langues_ocr()
+if not OCR_DISPONIBLE:
+    print("ATTENTION : Tesseract absent, les CV scannés ne pourront pas être lus "
+          "-> sudo apt install tesseract-ocr tesseract-ocr-fra")
+
+
+def _tesseract(image, *options) -> str:
+    """image : objet PIL. Envoyée à Tesseract en mémoire, résultat récupéré en mémoire."""
+    tampon = io.BytesIO()
+    image.save(tampon, format="PNG")
+    r = subprocess.run(["tesseract", "stdin", "stdout", *options],
+                       input=tampon.getvalue(), capture_output=True, timeout=120)
+    return r.stdout.decode("utf-8", errors="ignore")
+
+
+def _mots_lisibles(texte: str) -> int:
+    """Nombre de « vrais » mots : sert à juger si l'OCR a produit du texte ou du charabia."""
+    return len(re.findall(r"\b[^\W\d_]{3,}\b", texte))
+
+
+def ocr_image(image) -> str:
+    image = image.convert("L")
+    texte = _tesseract(image, "-l", OCR_LANGUES, "--psm", "3")
+    # Scan ou photo de travers ? Tesseract détecte l'orientation ; on garde la
+    # lecture qui donne le plus de mots lisibles.
+    try:
+        osd = _tesseract(image, "--psm", "0")
+        m = re.search(r"Rotate:\s*(\d+)", osd)
+        angle = int(m.group(1)) if m else 0
+    except Exception:  # noqa: BLE001
+        angle = 0
+    if angle:
+        autre = _tesseract(image.rotate(-angle, expand=True), "-l", OCR_LANGUES, "--psm", "3")
+        if _mots_lisibles(autre) > _mots_lisibles(texte):
+            texte = autre
+    return texte
+
+
+def lire_cv(flux, nom: str) -> tuple[str, str | None]:
+    """Renvoie (texte, message_d_erreur)."""
+    from PIL import Image, ImageOps
+
+    if nom.endswith(EXT_IMAGES):
+        if not OCR_DISPONIBLE:
+            return "", "La lecture des photos de CV n'est pas disponible sur ce serveur. Envoyez un PDF."
+        try:
+            image = ImageOps.exif_transpose(Image.open(flux))  # remet droite une photo de téléphone
+            image.thumbnail((3000, 3000))
+            texte = ocr_image(image)
+        except Exception:  # noqa: BLE001
+            return "", "Cette image n'a pas pu être lue."
+    else:
+        try:
+            with pdfplumber.open(flux) as pdf:
+                texte = "\n".join((p.extract_text() or "") for p in pdf.pages[:6]).strip()
+                if len(texte) < 100 and OCR_DISPONIBLE:
+                    # PDF scanné : on « photographie » chaque page en mémoire puis OCR
+                    texte = "\n".join(
+                        ocr_image(p.to_image(resolution=OCR_RESOLUTION).original)
+                        for p in pdf.pages[:OCR_PAGES_MAX])
+        except subprocess.TimeoutExpired:
+            return "", "La lecture du CV scanné a pris trop de temps. Essayez un fichier plus léger."
+        except Exception:  # noqa: BLE001
+            return "", "Ce fichier PDF n'a pas pu être lu."
+
+    texte = re.sub(r"[ \t]+", " ", texte).strip()
+    if len(texte) < 100 or _mots_lisibles(texte) < 15:
+        if not OCR_DISPONIBLE:
+            return "", ("Aucun texte trouvé dans ce PDF (CV scanné ?). "
+                        "Essayez un PDF exporté depuis Word ou LibreOffice.")
+        return "", ("Le texte du CV n'a pas pu être reconnu. Essayez un scan plus net, "
+                    "bien droit et bien éclairé, ou un PDF exporté depuis Word ou LibreOffice.")
+    return texte, None
+
+
+@app.route("/api/analyser", methods=["POST"])
+def api_analyser():
+    fichier = request.files.get("cv")
+    nom = (fichier.filename or "").lower() if fichier else ""
+    if not nom.endswith((".pdf",) + EXT_IMAGES):
+        return jsonify(erreur="Merci de choisir un CV en PDF, ou une photo (JPG, PNG)."), 400
+
+    # 1. Texte du CV, lu en mémoire ; le fichier est oublié juste après
+    try:
+        cv_texte, erreur_lecture = lire_cv(fichier.stream, nom)
+    finally:
+        fichier.stream.close()
+    if erreur_lecture:
+        return jsonify(erreur=erreur_lecture), 400
+
+    # 2. Localisation : coordonnées du navigateur, sinon code postal / commune
+    lat, lon = request.form.get("lat"), request.form.get("lon")
+    if lat and lon:
+        lat, lon = float(lat), float(lon)
+        l = lieu_le_plus_proche(lat, lon)
+        nom_lieu = f"{l['nom']} ({l['cp']})" if l else "votre position"
+    else:
+        l = chercher_lieu(request.form.get("cp", ""))
+        if not l:
+            return jsonify(erreur="Code postal ou commune introuvable."), 400
+        # Code postal affiché : si un nom de commune existe deux fois, l'erreur se voit
+        lat, lon, nom_lieu = l["lat"], l["lon"], f"{l['nom']} ({l['cp']})"
+
+    rayon = min(max(int(request.form.get("rayon", "25")), 5), 150)
+    mots = request.form.get("mots", "").strip()[:100]
+    nb_voulu = int(request.form.get("nb", "30")) if request.form.get("nb", "").isdigit() else 30
+    nb_voulu = nb_voulu if nb_voulu in NB_CHOIX else 30
+
+    # 3. Offres proches puis classement
+    try:
+        offres = recuperer_offres(lat, lon, rayon, mots)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Erreur offres : {exc}")
+        return jsonify(erreur="Les offres sont en cours de chargement, réessayez dans quelques minutes."), 503
+    nb_trouvees = len(offres)
+    offres = classer(cv_texte, offres, nb_voulu)
+
+    # 4. Cache en mémoire, lié à un identifiant aléatoire
+    effacer_session(request.cookies.get(COOKIE))
+    sid = secrets.token_urlsafe(32)
+    with VERROU:
+        SESSIONS[sid] = {"cv": cv_texte, "offres": offres, "analyses": 0, "vu": time.time()}
+
+    reponse = make_response(jsonify(
+        lieu=nom_lieu, rayon=rayon, nb=len(offres), nb_trouvees=nb_trouvees,
+        synchro=texte_synchro(), centre=[round(lat, 3), round(lon, 3)],
+        offres=[{k: o.get(k) for k in ("titre", "lieu", "km", "contrat", "employeur", "lien",
+                                        "niveau", "pct", "pos", "pourquoi")}
+                for o in offres],
+    ))
+    reponse.set_cookie(COOKIE, sid, httponly=True, secure=request.is_secure, samesite="Strict")
+    return reponse
+
+
+@app.route("/api/detail/<int:i>", methods=["POST"])
+def api_detail(i):
+    s = session_courante()
+    if not s:
+        return jsonify(erreur="Session expirée : vos données ont été effacées. Rechargez votre CV."), 410
+    if not 0 <= i < len(s["offres"]):
+        return jsonify(erreur="Offre inconnue."), 404
+    if MOTEUR in ("ollama", "claude"):  # la limite ne sert qu'à protéger le LLM
+        if s["analyses"] >= MAX_ANALYSES_PAR_SESSION:
+            return jsonify(erreur=f"Limite de {MAX_ANALYSES_PAR_SESSION} analyses atteinte pour cette visite."), 429
+        s["analyses"] += 1
+    try:
+        return jsonify(analyser_offre(s["cv"], s["offres"][i]))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Erreur LLM : {exc}")
+        return jsonify(erreur="L'analyse a échoué, réessayez dans un instant."), 502
+
+
+@app.route("/api/effacer", methods=["POST"])
+def api_effacer():
+    effacer_session(request.cookies.get(COOKIE))
+    reponse = make_response(jsonify(ok=True))
+    reponse.delete_cookie(COOKIE)
+    return reponse
+
+
+@app.errorhandler(413)
+def trop_gros(_):
+    return jsonify(erreur=f"Fichier trop lourd ({MAX_CV_MO} Mo maximum)."), 413
+
+
+# ============================================================================
+# Page web (une seule page, tout se passe en JavaScript)
+# ============================================================================
+PAGE = r"""<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CV Matcher</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>
+  :root { --vert:#0B5E57; --vert-clair:#E3F0EE; --fond:#F6F5F1; --texte:#1C2430; --gris:#4A5563;
+          --bord:#DDDAD2; --rouge:#A3401A; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--fond); color:var(--texte);
+         font-family: "Atkinson Hyperlegible", system-ui, sans-serif; font-size:16px; line-height:1.5; }
+  main { max-width: 640px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 1.7rem; line-height:1.2; margin: 8px 0; }
+  h2 { font-size: 1.1rem; margin: 0 0 10px; }
+  .bandeau { background:var(--vert-clair); color:#0E3F3A; border-radius:12px; padding:12px 14px; font-size:.9rem; }
+  .carte { background:#fff; border:1px solid var(--bord); border-radius:16px; padding:18px; margin-top:16px; }
+  label.depot { display:block; border:2px dashed #9AA6A3; border-radius:12px; padding:22px; text-align:center;
+                cursor:pointer; color:var(--vert); font-weight:700; }
+  input[type=file] { position:absolute; left:-9999px; }
+  input[type=text] { width:100%; min-height:48px; border:1.5px solid #9AA6A3; border-radius:10px;
+                     padding:0 12px; font:inherit; }
+  .btn { min-height:48px; border-radius:12px; font:inherit; font-weight:700; cursor:pointer; width:100%; }
+  .btn-plein { background:var(--vert); color:#fff; border:none; font-size:1.1rem; min-height:56px; }
+  .btn-contour { background:#fff; color:var(--vert); border:1.5px solid var(--vert); }
+  .btn-rouge { background:#fff; color:var(--rouge); border:1.5px solid var(--rouge); width:auto; padding:0 14px; min-height:40px; }
+  .pilules { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+  .pilules.trois { grid-template-columns:repeat(3,1fr); }
+  .tete-offre { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+  .pct { flex-shrink:0; width:58px; height:58px; border-radius:50%; display:flex; align-items:center;
+         justify-content:center; font-weight:700; font-size:1.05rem; }
+  .p3 { background:var(--vert-clair); color:var(--vert); } .p2 { background:#EEF0F2; color:#3B4655; }
+  .p1 { background:#F4F1EA; color:#6A5A3A; }
+  #carte { height:340px; border-radius:16px; border:1px solid var(--bord); margin-top:16px; z-index:0; }
+  .lien-carte { background:none; border:none; padding:0; color:var(--vert); text-decoration:underline;
+                font:inherit; font-size:.85rem; cursor:pointer; }
+  .offre.surbrillance { outline:3px solid var(--vert); }
+  details.pourquoi { font-size:.85rem; color:var(--gris); margin:0 0 10px; }
+  details.pourquoi summary { cursor:pointer; color:var(--vert); min-height:32px; display:flex; align-items:center; }
+  details.pourquoi p { margin:4px 0 0; }
+  .leaflet-popup-content { font-family:inherit; font-size:.9rem; }
+  .leaflet-popup-content ul { margin:4px 0 0; padding-left:18px; }
+  .pilules button { min-height:44px; border-radius:22px; border:1.5px solid #9AA6A3; background:#fff; font:inherit; }
+  .pilules button[aria-pressed=true] { background:var(--vert); border-color:var(--vert); color:#fff; font-weight:700; }
+  .petit { font-size:.85rem; color:var(--gris); }
+  .champ { display:flex; flex-direction:column; gap:6px; margin-top:12px; }
+  .entete-res { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .offre h3 { margin:0; font-size:1.05rem; }
+  .niveau { display:inline-block; padding:2px 10px; border-radius:12px; font-size:.8rem; font-weight:700; }
+  .n3 { background:var(--vert-clair); color:var(--vert); } .n2 { background:#EEF0F2; color:#3B4655; }
+  .n1 { background:#F4F1EA; color:#6A5A3A; }
+  .analyse { background:var(--fond); border-radius:12px; padding:12px; margin-top:10px; font-size:.95rem; }
+  .analyse ul { margin:4px 0 8px; padding-left:20px; }
+  .ok { color:var(--vert); font-weight:700; } .ko { color:var(--rouge); font-weight:700; }
+  .erreur { background:#FBEAE4; color:#7A2E12; border-radius:10px; padding:10px 12px; margin-top:12px; }
+  .cache { display:none; }
+  a { color:var(--vert); }
+</style>
+</head>
+<body>
+<main>
+  <section id="ecran-depot">
+    <h1>Trouvez les offres qui vous correspondent</h1>
+    <p>Déposez votre CV : nous le comparons aux offres d'emploi du Forem près de chez vous.</p>
+    <div class="bandeau">
+      <strong>Votre CV n'est jamais enregistré.</strong>
+      Il reste en mémoire le temps de votre visite et est effacé dès que vous fermez la page
+      (au plus tard après {{ ttl }} minutes d'inactivité).
+      {% if backend == 'claude' %}
+      Pour l'analyse détaillée d'une offre, le texte du CV est transmis au service d'IA Claude (Anthropic).
+      {% else %}
+      L'analyse est faite sur notre serveur : votre CV n'est transmis à aucun service extérieur.
+      {% endif %}
+    </div>
+
+    <form id="formulaire">
+      <div class="carte">
+        <h2>1. Votre CV</h2>
+        <label class="depot" for="cv" id="nom-fichier">Choisir mon CV<br>
+          <span class="petit">PDF, scan ou photo (JPG, PNG) · 5 Mo maximum</span></label>
+        <input type="file" id="cv" name="cv" accept="application/pdf,image/jpeg,image/png" required>
+      </div>
+
+      <div class="carte">
+        <h2>2. Où cherchez-vous ?</h2>
+        <button type="button" class="btn btn-contour" id="geo">Utiliser ma position</button>
+        <p class="petit" id="geo-info"></p>
+        <div class="champ">
+          <label for="cp"><strong>ou code postal / commune</strong></label>
+          <input type="text" id="cp" name="cp" placeholder="ex : 4141 ou Sprimont">
+        </div>
+        <div class="champ">
+          <strong>Distance maximale</strong>
+          <div class="pilules" id="rayons">
+            <button type="button" data-r="10" aria-pressed="false">10 km</button>
+            <button type="button" data-r="25" aria-pressed="true">25 km</button>
+            <button type="button" data-r="50" aria-pressed="false">50 km</button>
+            <button type="button" data-r="100" aria-pressed="false">100 km</button>
+          </div>
+        </div>
+        <div class="champ">
+          <label for="mots"><strong>Mot-clé (facultatif)</strong></label>
+          <input type="text" id="mots" name="mots" placeholder="ex : technicien, magasinier...">
+        </div>
+        <div class="champ">
+          <strong>Nombre d'offres à afficher</strong>
+          <div class="pilules trois" id="nombres">
+            <button type="button" data-n="30" aria-pressed="true">30</button>
+            <button type="button" data-n="50" aria-pressed="false">50</button>
+            <button type="button" data-n="100" aria-pressed="false">100</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="erreur-depot" class="erreur cache"></div>
+      <p style="margin-top:20px"><button type="submit" class="btn btn-plein" id="envoyer">Analyser mon CV</button></p>
+    </form>
+    <p class="petit">Offres : open data du Forem (ODWB). Pour postuler, vous êtes redirigé vers le site du Forem.<br>
+      <strong>{{ synchro }}</strong><br>
+      Analyse détaillée : {{ moteur }}</p>
+  </section>
+
+  <section id="ecran-resultats" class="cache">
+    <div class="entete-res">
+      <button type="button" class="btn-rouge btn" id="recommencer">← Nouveau CV</button>
+      <button type="button" class="btn-rouge btn" id="effacer">Effacer mes données</button>
+    </div>
+    <h1 id="titre-res"></h1>
+    <p class="petit">Triées par pourcentage de correspondance avec votre CV (estimation indicative).
+      Touchez « Analyser » pour le détail d'une offre.<br>
+      <span id="synchro-res"></span></p>
+    <div id="carte" role="region" aria-label="Carte des lieux de travail"></div>
+    <p class="petit">Les points indiquent la commune du lieu de travail, pas l'adresse exacte de l'entreprise.</p>
+    <div id="liste"></div>
+  </section>
+</main>
+
+<script>
+let coords = null, rayon = 25, nombre = 30, carte = null;
+const $ = id => document.getElementById(id);
+
+$('cv').addEventListener('change', e => {
+  const f = e.target.files[0];
+  if (f) $('nom-fichier').textContent = '✓ ' + f.name;
+});
+
+document.querySelectorAll('#rayons button').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('#rayons button').forEach(x => x.setAttribute('aria-pressed', 'false'));
+  b.setAttribute('aria-pressed', 'true');
+  rayon = parseInt(b.dataset.r);
+}));
+
+document.querySelectorAll('#nombres button').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('#nombres button').forEach(x => x.setAttribute('aria-pressed', 'false'));
+  b.setAttribute('aria-pressed', 'true');
+  nombre = parseInt(b.dataset.n);
+}));
+
+$('geo').addEventListener('click', () => {
+  if (!navigator.geolocation) { $('geo-info').textContent = 'Géolocalisation non disponible.'; return; }
+  $('geo-info').textContent = 'Recherche de votre position...';
+  navigator.geolocation.getCurrentPosition(async pos => {
+    // arrondi à ~1 km : assez pour les distances, jamais une adresse exacte
+    coords = { lat: Math.round(pos.coords.latitude * 100) / 100,
+               lon: Math.round(pos.coords.longitude * 100) / 100 };
+    const r = await fetch(`api/lieu?lat=${coords.lat}&lon=${coords.lon}`).then(r => r.json());
+    $('geo-info').textContent = `Position : ${r.lieu}. Pas correct ? Tapez votre code postal ci-dessous.`;
+  }, () => { $('geo-info').textContent = 'Position refusée : indiquez votre code postal.'; });
+});
+
+$('cp').addEventListener('input', () => { coords = null; $('geo-info').textContent = ''; });
+
+function erreur(id, msg) { const el = $(id); el.textContent = msg; el.classList.remove('cache'); }
+
+$('formulaire').addEventListener('submit', async e => {
+  e.preventDefault();
+  $('erreur-depot').classList.add('cache');
+  const fd = new FormData();
+  fd.append('cv', $('cv').files[0]);
+  fd.append('rayon', rayon);
+  fd.append('mots', $('mots').value);
+  fd.append('nb', nombre);
+  if (coords) { fd.append('lat', coords.lat); fd.append('lon', coords.lon); }
+  else if ($('cp').value.trim()) fd.append('cp', $('cp').value);
+  else { erreur('erreur-depot', 'Indiquez votre position ou un code postal.'); return; }
+
+  const bouton = $('envoyer');
+  bouton.disabled = true;
+  bouton.textContent = 'Analyse en cours... (un CV scanné peut prendre jusqu\'à une minute)';
+  try {
+    const r = await fetch('api/analyser', { method: 'POST', body: fd });
+    const data = await r.json();
+    if (!r.ok) { erreur('erreur-depot', data.erreur || 'Erreur inattendue.'); return; }
+    afficherResultats(data);
+  } catch { erreur('erreur-depot', 'Connexion impossible, réessayez.'); }
+  finally { bouton.disabled = false; bouton.textContent = 'Analyser mon CV'; }
+});
+
+const NIVEAUX = { 3: 'Très pertinent', 2: 'Pertinent', 1: 'À voir' };
+
+function el(tag, attrs = {}, ...enfants) {
+  const n = document.createElement(tag);
+  Object.entries(attrs).forEach(([k, v]) => k === 'class' ? n.className = v : n.setAttribute(k, v));
+  enfants.forEach(c => n.append(c));
+  return n;
+}
+
+function afficherResultats(data) {
+  $('ecran-depot').classList.add('cache');
+  $('ecran-resultats').classList.remove('cache');
+  const affichees = data.nb < data.nb_trouvees ? `Les ${data.nb} meilleures sur ${data.nb_trouvees} offres`
+                                               : `${data.nb} offre${data.nb > 1 ? 's' : ''}`;
+  $('titre-res').textContent = `${affichees} à moins de ${data.rayon} km de ${data.lieu}`;
+  $('synchro-res').textContent = data.synchro || '';
+  const liste = $('liste'); liste.innerHTML = '';
+  if (!data.nb) liste.append(el('p', {}, 'Aucune offre trouvée : essayez une distance plus grande ou sans mot-clé.'));
+  data.offres.forEach((o, i) => {
+    const infos = [o.lieu, o.km != null ? o.km + ' km' : '', o.contrat, o.employeur].filter(Boolean).join(' · ');
+    const zone = el('div');
+    const btn = el('button', { type: 'button', class: 'btn btn-contour' }, 'Analyser cette offre');
+    btn.addEventListener('click', () => analyser(i, btn, zone));
+    const voirCarte = el('button', { type: 'button', class: 'lien-carte' }, 'Voir sur la carte');
+    voirCarte.addEventListener('click', () => montrerSurCarte(i));
+    const fiche = el('article', { class: 'carte offre', id: `offre-${i}` },
+      el('div', { class: 'tete-offre' },
+        el('div', {},
+          el('span', { class: `niveau n${o.niveau}` }, NIVEAUX[o.niveau]),
+          el('h3', {}, o.titre),
+          el('p', { class: 'petit', style: 'margin:4px 0 4px' }, infos),
+          o.pos ? voirCarte : ''),
+        el('div', { class: `pct p${o.niveau}`, 'aria-label': `Correspondance ${o.pct} pour cent` }, `${o.pct}%`)),
+      zone, btn);
+    fiche.querySelector('.tete-offre').style.marginBottom = '10px';
+    if (o.pourquoi) {
+      const details = el('details', { class: 'pourquoi' },
+        el('summary', {}, 'Pourquoi ce score ?'), el('p', {}, o.pourquoi));
+      fiche.insertBefore(details, zone);
+    }
+    if (o.lien) fiche.append(el('p', { style: 'margin:10px 0 0' },
+      el('a', { href: o.lien, target: '_blank', rel: 'noopener' }, 'Voir l\'offre sur le Forem ↗')));
+    liste.append(fiche);
+  });
+  window.scrollTo(0, 0);
+  dessinerCarte(data);
+}
+
+// ---------------------------------------------------------------- Carte
+const COULEURS = { 3: '#0B5E57', 2: '#5B6B7A', 1: '#A08A5C' };
+let marqueurs = {};
+
+function dessinerCarte(data) {
+  if (typeof L === 'undefined') { $('carte').classList.add('cache'); return; }  // carte indisponible
+  $('carte').classList.remove('cache');
+  if (carte) { carte.remove(); carte = null; }
+  marqueurs = {};
+  carte = L.map('carte', { scrollWheelZoom: false });
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 18, attribution: '© contributeurs OpenStreetMap'
+  }).addTo(carte);
+
+  const centre = data.centre;
+  L.circle(centre, { radius: data.rayon * 1000, color: '#0B5E57', weight: 1, fillOpacity: 0.04 }).addTo(carte);
+  L.circleMarker(centre, { radius: 7, color: '#fff', weight: 2, fillColor: '#1C2430', fillOpacity: 1 })
+    .addTo(carte).bindTooltip('Votre point de recherche');
+
+  // Plusieurs offres dans la même commune : un seul point avec la liste
+  const groupes = new Map();
+  data.offres.forEach((o, i) => {
+    if (!o.pos) return;
+    const cle = o.pos.join(',');
+    if (!groupes.has(cle)) groupes.set(cle, []);
+    groupes.get(cle).push(i);
+  });
+
+  const points = [centre];
+  groupes.forEach((indices, cle) => {
+    const pos = cle.split(',').map(Number);
+    const meilleur = Math.max(...indices.map(i => data.offres[i].niveau));
+    const m = L.circleMarker(pos, {
+      radius: Math.min(8 + (indices.length - 1) * 2, 16), color: '#fff', weight: 2,
+      fillColor: COULEURS[meilleur], fillOpacity: 0.9
+    }).addTo(carte);
+    const contenu = el('div');
+    contenu.append(el('strong', {}, data.offres[indices[0]].lieu || 'Lieu de travail'));
+    const ul = el('ul');
+    indices.sort((a, b) => data.offres[b].pct - data.offres[a].pct).forEach(i => {
+      const lien = el('a', { href: `#offre-${i}` }, `${data.offres[i].pct}% · ${data.offres[i].titre}`);
+      lien.addEventListener('click', ev => { ev.preventDefault(); allerVersOffre(i); });
+      ul.append(el('li', {}, lien));
+    });
+    contenu.append(ul);
+    m.bindPopup(contenu, { maxHeight: 200, maxWidth: 260 });
+    indices.forEach(i => marqueurs[i] = m);
+    points.push(pos);
+  });
+
+  carte.fitBounds(L.latLngBounds(points).pad(0.15));
+  setTimeout(() => carte.invalidateSize(), 50);
+}
+
+function montrerSurCarte(i) {
+  const m = marqueurs[i];
+  if (!m || !carte) return;
+  $('carte').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  carte.setView(m.getLatLng(), Math.max(carte.getZoom(), 12), { animate: false });
+  m.openPopup();  // la carte se décale d'elle-même pour que la bulle tienne entièrement
+}
+
+function allerVersOffre(i) {
+  const fiche = $(`offre-${i}`);
+  if (!fiche) return;
+  fiche.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  fiche.classList.add('surbrillance');
+  setTimeout(() => fiche.classList.remove('surbrillance'), 2000);
+}
+
+async function analyser(i, btn, zone) {
+  btn.disabled = true; btn.textContent = 'Analyse en cours {{ attente }}...';
+  try {
+    const r = await fetch(`api/detail/${i}`, { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) { zone.replaceChildren(el('div', { class: 'erreur' }, d.erreur)); btn.textContent = 'Réessayer'; btn.disabled = false; return; }
+    const ul = items => { const u = el('ul'); items.forEach(t => u.append(el('li', {}, t))); return u; };
+    const bloc = el('div', { class: 'analyse' });
+    if (d.colle.length) bloc.append(el('div', { class: 'ok' }, '✓ Ce qui colle'), ul(d.colle));
+    if (d.manque.length) bloc.append(el('div', { class: 'ko' }, '! Demandé, absent de votre CV'), ul(d.manque));
+    if (d.note && d.note.length) bloc.append(el('strong', {}, 'À noter'), ul(d.note));
+    if (!d.colle.length && !d.manque.length) bloc.append(el('p', { style: 'margin:0 0 6px' }, 'Aucune exigence précise repérée dans cette offre.'));
+    if (d.conseil) bloc.append(el('strong', {}, 'Conseil'), el('p', { style: 'margin:4px 0 0' }, d.conseil));
+    zone.replaceChildren(bloc);
+    btn.remove();
+  } catch { btn.textContent = 'Réessayer'; btn.disabled = false; }
+}
+
+function effacer() { navigator.sendBeacon('api/effacer'); }
+
+$('effacer').addEventListener('click', async () => {
+  await fetch('api/effacer', { method: 'POST' });
+  $('liste').innerHTML = '';
+  if (carte) { carte.remove(); carte = null; }
+  $('carte').classList.add('cache');
+  $('titre-res').textContent = 'Vos données ont été effacées.';
+});
+
+$('recommencer').addEventListener('click', () => {
+  effacer();
+  $('ecran-resultats').classList.add('cache');
+  $('ecran-depot').classList.remove('cache');
+});
+
+// Fermeture de l'onglet / de la page : effacement immédiat du cache
+window.addEventListener('pagehide', effacer);
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    # 127.0.0.1 : accessible uniquement par Apache. Jamais debug=True en public.
+    app.run(host=HOST, port=PORT, debug=False, threaded=True)

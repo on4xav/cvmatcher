@@ -1,0 +1,19 @@
+# Environnement Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Données téléchargées automatiquement (offres publiques du Forem, ~26 Mo, rafraîchies au démarrage)
+offres_cache.json
+offres_cache.tmp
+
+# Archive GeoNames (BE.txt suffit)
+BE.zip
+
+# Anciennes versions du script
+cv_matcher_public_01.py
+cv_matcher_public_02.py
+
+# Secrets
+.env

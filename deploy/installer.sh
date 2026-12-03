@@ -20,7 +20,21 @@ installer_unites() {
     for f in cvmatcher.service cvmatcher-maj.service cvmatcher-maj.timer; do
         sed -e "s|@DIR@|$DIR|g" -e "s|@USER@|$APP_USER|g" "$DIR/deploy/$f" > "/etc/systemd/system/$f"
     done
+    # Ollama passe après le site quand le processeur est saturé (Nice / CPUWeight)
+    local ollama_redemarrer=0
+    if [ -f /etc/systemd/system/ollama.service ] || [ -f /lib/systemd/system/ollama.service ] \
+            || [ -f /usr/lib/systemd/system/ollama.service ]; then
+        local dropin=/etc/systemd/system/ollama.service.d/cvmatcher-priorite.conf
+        if ! cmp -s "$DIR/deploy/ollama-priorite.conf" "$dropin"; then
+            install -D -m 644 "$DIR/deploy/ollama-priorite.conf" "$dropin"
+            ollama_redemarrer=1
+        fi
+    fi
     systemctl daemon-reload
+    if [ "$ollama_redemarrer" = 1 ]; then
+        echo "Priorité d'Ollama abaissée, redémarrage d'Ollama."
+        systemctl try-restart ollama.service || true
+    fi
 }
 
 if [ "${1:-}" = "--unites" ]; then

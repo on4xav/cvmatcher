@@ -40,7 +40,7 @@ main() {
         echo "Nouvelles bibliothèques Python..."
         runuser -u "$U" -- "$DIR/venv/bin/pip" install -q -r "$DIR/requirements.txt"
     fi
-    if grep -qE '^deploy/.*\.(service|timer)$' <<<"$changes"; then
+    if grep -qE '^deploy/.*\.(service|timer|conf)$' <<<"$changes"; then
         echo "Fichiers systemd modifiés, réinstallation..."
         "$DIR/deploy/installer.sh" --unites
     fi

@@ -1,5 +1,6 @@
 # Démarre CV Matcher au boot et le relance s'il s'arrête.
-# Installé par deploy/installer.sh (les @...@ sont remplacés à l'installation).
+# Installé par deploy/installer.sh (les @...@ sont remplacés à l'installation),
+# avec ollama-priorite.conf qui fait passer Ollama après le site.
 [Unit]
 Description=CV Matcher
 Wants=network-online.target

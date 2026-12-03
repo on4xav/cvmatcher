@@ -771,9 +771,7 @@ def appeler_llm(prompt: str, en_json: bool = True, longueur: int = 250,
         return "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text")
     demande = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False,
                "keep_alive": "30m",                     # garde le modèle chargé entre deux analyses
-               "options": {"temperature": temperature,
-                           "num_predict": longueur,     # réponse courte = beaucoup plus rapide
-                           "num_ctx": contexte}}
+               "options": _options_ollama(temperature, longueur, contexte)}
     if en_json:
         demande["format"] = "json"
     r = requests.post(f"{OLLAMA_URL}/api/generate", json=demande, timeout=OLLAMA_TIMEOUT)
@@ -785,6 +783,19 @@ def appeler_llm(prompt: str, en_json: bool = True, longueur: int = 250,
 # CV allégé (sans coordonnées ni rubriques) plutôt que le document entier.
 OLLAMA_CV_CARACTERES = int(os.environ.get("OLLAMA_CV_CARACTERES", "1800"))
 OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", "600"))
+# Cœurs donnés au modèle local. Par défaut on en laisse un libre, pour que le site
+# et le système restent réactifs pendant que l'IA écrit (Raspberry Pi : 3 sur 4).
+# 0 = laisser Ollama décider (il prend tous les cœurs).
+OLLAMA_THREADS = int(os.environ.get("OLLAMA_THREADS", str(max(1, (os.cpu_count() or 2) - 1))))
+
+
+def _options_ollama(temperature: float, longueur: int, contexte: int) -> dict:
+    options = {"temperature": temperature,
+               "num_predict": longueur,                 # réponse courte = beaucoup plus rapide
+               "num_ctx": contexte}
+    if OLLAMA_THREADS > 0:
+        options["num_thread"] = OLLAMA_THREADS
+    return options
 
 
 def cv_pour_llm(cv_texte: str) -> str:
@@ -1080,7 +1091,7 @@ LETTRE_DESCRIPTION = 1200      # caractères de l'offre lus par l'IA (missions e
 def _flux_ollama(prompt: str, longueur: int, temperature: float, contexte: int):
     """Morceaux de texte produits par Ollama, dès qu'ils arrivent."""
     demande = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": True, "keep_alive": "30m",
-               "options": {"temperature": temperature, "num_predict": longueur, "num_ctx": contexte}}
+               "options": _options_ollama(temperature, longueur, contexte)}
     with requests.post(f"{OLLAMA_URL}/api/generate", json=demande, stream=True,
                        timeout=(10, OLLAMA_TIMEOUT)) as r:
         r.raise_for_status()
@@ -1359,6 +1370,65 @@ def api_analyser():
     return reponse
 
 
+# Une analyse ou une lettre déjà faite pendant la visite n'est pas recalculée : sur
+# téléphone, l'écran qui se met en veille coupe souvent la connexion pendant les deux
+# minutes d'attente, et « Réessayer » relançait tout le calcul (processeur du Pi à 100 %).
+# Le travail continue sur le serveur ; le nouvel essai reprend le résultat, ou attend
+# celui qui est en cours. Tout est effacé avec la session.
+class Travail:
+    """Calcul (analyse ou lettre) d'une offre, partagé entre les essais successifs."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.lignes: list = []      # lettre : lignes NDJSON déjà produites
+        self.resultat = None        # analyse : réponse JSON
+        self.fini = False
+        self.echec = False
+        self.refaire = False        # résultat de secours (IA en panne) : recalculé au prochain essai
+
+    def ajouter(self, ligne):
+        with self.cond:
+            self.lignes.append(ligne)
+            self.cond.notify_all()
+
+    def terminer(self, resultat=None, echec=False, refaire=False):
+        with self.cond:
+            self.resultat, self.echec, self.refaire, self.fini = resultat, echec, echec or refaire, True
+            self.cond.notify_all()
+
+    def attendre_fin(self) -> bool:
+        with self.cond:
+            return self.cond.wait_for(lambda: self.fini, timeout=OLLAMA_TIMEOUT + 60)
+
+    def suivre(self):
+        """Toutes les lignes, depuis le début, au fur et à mesure qu'elles arrivent."""
+        n = 0
+        while True:
+            with self.cond:
+                self.cond.wait_for(lambda: n < len(self.lignes) or self.fini, timeout=OLLAMA_TIMEOUT + 60)
+                nouvelles, fini = self.lignes[n:], self.fini
+            n += len(nouvelles)
+            yield from nouvelles
+            if fini and not nouvelles:
+                return
+
+
+def _travail(s: dict, sorte: str, i: int, limite: int, compteur: str):
+    """(travail, nouveau) ; travail None + message si la limite de la visite est atteinte.
+    Un travail échoué, ou fait sans IA parce qu'elle était en panne, est relancé au prochain essai."""
+    with VERROU:  # deux clics simultanés ne lancent qu'un calcul
+        travaux = s.setdefault(sorte, {})
+        t = travaux.get(i)
+        if t and not (t.fini and t.refaire):
+            return t, False
+        if MOTEUR in ("ollama", "claude"):  # la limite ne sert qu'à protéger le LLM
+            if s.get(compteur, 0) >= limite:
+                return None, False
+            s[compteur] = s.get(compteur, 0) + 1
+        t = travaux[i] = Travail()
+        return t, True
+
+
 @app.route("/api/detail/<int:i>", methods=["POST"])
 def api_detail(i):
     s = session_courante()
@@ -1366,16 +1436,21 @@ def api_detail(i):
         return jsonify(erreur="Session expirée : vos données ont été effacées. Rechargez votre CV."), 410
     if not 0 <= i < len(s["offres"]):
         return jsonify(erreur="Offre inconnue."), 404
-    if MOTEUR in ("ollama", "claude"):  # la limite ne sert qu'à protéger le LLM
-        with VERROU:  # deux clics simultanés ne doivent pas dépasser la limite
-            if s["analyses"] >= MAX_ANALYSES_PAR_SESSION:
-                return jsonify(erreur=f"Limite de {MAX_ANALYSES_PAR_SESSION} analyses atteinte pour cette visite."), 429
-            s["analyses"] += 1
-    try:
-        return jsonify(analyser_offre(s["cv"], s["offres"][i]))
-    except Exception as exc:  # noqa: BLE001
-        print(f"Erreur LLM : {exc}")
+    t, nouveau = _travail(s, "travaux_analyse", i, MAX_ANALYSES_PAR_SESSION, "analyses")
+    if t is None:
+        return jsonify(erreur=f"Limite de {MAX_ANALYSES_PAR_SESSION} analyses atteinte pour cette visite."), 429
+    if nouveau:
+        try:
+            r = analyser_offre(s["cv"], s["offres"][i])
+            t.terminer(r, refaire=any("Analyse IA indisponible" in n for n in r.get("note", [])))
+        except Exception as exc:  # noqa: BLE001
+            print(f"Erreur LLM : {exc}")
+            t.terminer(echec=True)
+    elif not t.attendre_fin():
+        return jsonify(erreur="L'analyse prend trop de temps, réessayez dans un instant."), 504
+    if t.echec:
         return jsonify(erreur="L'analyse a échoué, réessayez dans un instant."), 502
+    return jsonify(t.resultat)
 
 
 @app.route("/api/lettre/<int:i>", methods=["POST"])
@@ -1385,13 +1460,29 @@ def api_lettre(i):
         return jsonify(erreur="Session expirée : vos données ont été effacées. Rechargez votre CV."), 410
     if not 0 <= i < len(s["offres"]):
         return jsonify(erreur="Offre inconnue."), 404
-    with VERROU:
-        if s.get("lettres", 0) >= MAX_LETTRES_PAR_SESSION:
-            return jsonify(erreur=f"Limite de {MAX_LETTRES_PAR_SESSION} lettres atteinte pour cette visite."), 429
-        s["lettres"] = s.get("lettres", 0) + 1
+    t, nouveau = _travail(s, "travaux_lettre", i, MAX_LETTRES_PAR_SESSION, "lettres")
+    if t is None:
+        return jsonify(erreur=f"Limite de {MAX_LETTRES_PAR_SESSION} lettres atteinte pour cette visite."), 429
+    if nouveau:
+        # Rédigée à part : si la page se coupe (écran en veille), la lettre se termine
+        # quand même et le prochain essai la reçoit sans tout recalculer.
+        cv, offre = s["cv"], s["offres"][i]
+
+        def rediger():
+            ia = False
+            try:
+                for ligne in flux_lettre(cv, offre):
+                    if ligne.startswith('{"lettre"'):
+                        ia = json.loads(ligne).get("ia", False)
+                    t.ajouter(ligne)
+            except Exception as exc:  # noqa: BLE001
+                print(f"Erreur lettre : {exc}")
+            t.terminer(refaire=not ia)      # lettre modèle (IA en panne) : on réessaiera l'IA
+
+        threading.Thread(target=rediger, daemon=True).start()
     # application/x-ndjson n'est pas compressé par Caddy (encode gzip) : rien n'est retenu
     # en route, chaque morceau arrive tout de suite dans la page.
-    return Response(flux_lettre(s["cv"], s["offres"][i]), mimetype="application/x-ndjson",
+    return Response(t.suivre(), mimetype="application/x-ndjson",
                     headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
 

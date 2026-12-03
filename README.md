@@ -34,6 +34,18 @@ sudo deploy/mettre_a_jour.sh                # forcer une mise à jour tout de su
 sudo systemctl disable --now cvmatcher-maj.timer   # couper les mises à jour automatiques
 ```
 
+### HTTPS avec DuckDNS (port 443 déjà utilisé, ex. par Home Assistant)
+
+```bash
+sudo deploy/https.sh ton-nom.duckdns.org        # port 8443 par défaut
+```
+
+Installe [Caddy](https://caddyserver.com/) avec le module DuckDNS : le certificat
+Let's Encrypt est obtenu et renouvelé par validation DNS (jeton DuckDNS demandé au clavier,
+stocké dans `/etc/caddy/duckdns.env`), sans les ports 80/443. CV Matcher repasse en
+`HOST=127.0.0.1` : il n'est plus joignable qu'en HTTPS. Sur la box, rediriger le port TCP
+8443 vers le Raspberry. Adresse : `https://ton-nom.duckdns.org:8443`.
+
 `BE.txt` (codes postaux belges, [GeoNames](https://www.geonames.org/), CC BY 4.0) est inclus.
 Les offres sont téléchargées automatiquement au premier démarrage (`offres_cache.json`).
 

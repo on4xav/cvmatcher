@@ -47,7 +47,7 @@ import time
 from pathlib import Path
 
 import requests
-from flask import Flask, Request, jsonify, make_response, render_template_string, request
+from flask import Flask, Request, Response, jsonify, make_response, render_template_string, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import pdfplumber
@@ -740,7 +740,7 @@ Détails : {description}
 Points du CV qui correspondent à l'offre : {atouts}
 
 Consignes :
-- 3 paragraphes courts (220 à 300 mots au total), ton sincère et professionnel, vouvoiement.
+- 3 paragraphes courts (150 à 200 mots au total), ton sincère et professionnel, vouvoiement.
 - 1er paragraphe : le poste visé et pourquoi cet employeur ou ce poste intéresse.
 - 2e paragraphe : 2 ou 3 expériences ou compétences RÉELLES du CV utiles pour ce poste.
   N'invente aucune expérience, aucun diplôme, aucune compétence absente du CV.
@@ -801,25 +801,63 @@ def _lettre_modele(cv_texte: str, offre: dict) -> str:
     return "\n\n".join((p1, p2, p3, fin))
 
 
-def rediger_lettre(cv_texte: str, offre: dict) -> dict:
+# Lettre courte et lecture allégée : sur un Raspberry Pi, chaque mot écrit par l'IA
+# prend environ 0,2 s. Le texte est envoyé à la page au fur et à mesure.
+LETTRE_LONGUEUR = 450          # tokens max de la réponse (~200 mots)
+LETTRE_DESCRIPTION = 1000      # caractères de l'offre lus par l'IA
+
+
+def _flux_ollama(prompt: str, longueur: int, temperature: float, contexte: int):
+    """Morceaux de texte produits par Ollama, dès qu'ils arrivent."""
+    demande = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": True, "keep_alive": "30m",
+               "options": {"temperature": temperature, "num_predict": longueur, "num_ctx": contexte}}
+    with requests.post(f"{OLLAMA_URL}/api/generate", json=demande, stream=True,
+                       timeout=(10, OLLAMA_TIMEOUT)) as r:
+        r.raise_for_status()
+        for ligne in r.iter_lines():
+            if not ligne:
+                continue
+            d = json.loads(ligne)
+            if d.get("error"):
+                raise RuntimeError(d["error"])
+            if d.get("response"):
+                yield d["response"]
+            if d.get("done"):
+                break
+
+
+def flux_lettre(cv_texte: str, offre: dict):
+    """Lignes JSON envoyées à la page : {"debut": en-tête}, puis {"t": morceau} pendant
+    que l'IA écrit, enfin {"lettre": texte complet nettoyé, "ia": bool}."""
+    def ligne(obj):
+        return json.dumps(obj, ensure_ascii=False) + "\n"
+
+    entete = _entete_lettre(offre)
+    yield ligne({"debut": entete})
     corps, ia = None, False
     if MOTEUR in ("ollama", "claude"):
         atouts = analyser_mots_cles(cv_texte, offre)["colle"]
+        prompt = PROMPT_LETTRE.format(
+            cv=cv_pour_llm(cv_texte), titre=offre["titre"],
+            employeur=offre.get("employeur") or "non précisé", lieu=offre.get("lieu") or "",
+            description=offre["description"][:LETTRE_DESCRIPTION],
+            atouts=", ".join(atouts) or "à déduire du CV")
         try:
-            texte = appeler_llm(
-                PROMPT_LETTRE.format(cv=cv_pour_llm(cv_texte), titre=offre["titre"],
-                                     employeur=offre.get("employeur") or "non précisé",
-                                     lieu=offre.get("lieu") or "", description=offre["description"][:1500],
-                                     atouts=", ".join(atouts) or "à déduire du CV"),
-                en_json=False, longueur=700, temperature=0.5, contexte=4096)
+            if MOTEUR == "ollama":
+                morceaux = []
+                for m in _flux_ollama(prompt, LETTRE_LONGUEUR, 0.5, 3072):
+                    morceaux.append(m)
+                    yield ligne({"t": m})
+                texte = "".join(morceaux)
+            else:                                   # Claude répond en quelques secondes
+                texte = appeler_llm(prompt, en_json=False, longueur=LETTRE_LONGUEUR, temperature=0.5)
             corps = _nettoyer_lettre(texte)
             ia = len(corps) > 200
         except Exception as exc:  # noqa: BLE001 — l'IA en panne ne doit pas bloquer la personne
             print(f"Erreur IA lettre ({MOTEUR}) : {exc} -> lettre modèle")
     if not ia:
         corps = _lettre_modele(cv_texte, offre)
-    return {"lettre": _entete_lettre(offre) + corps + "\n\n[Prénom Nom]\n",
-            "ia": ia}
+    yield ligne({"lettre": entete + corps + "\n\n[Prénom Nom]\n", "ia": ia})
 
 
 MOTEUR = detecter_moteur()
@@ -860,7 +898,7 @@ def accueil():
                                   moteur=MOTEUR_LIBELLE, version=VERSION, max_mo=MAX_CV_MO,
                                   attente={"ollama": "(1 à 3 minutes)", "claude": "(quelques secondes)"}
                                   .get(MOTEUR, ""),
-                                  attente_lettre={"ollama": "(2 à 5 minutes)", "claude": "(quelques secondes)"}
+                                  attente_lettre={"ollama": "(environ 2 minutes)", "claude": "(quelques secondes)"}
                                   .get(MOTEUR, ""))
 
 
@@ -1078,11 +1116,10 @@ def api_lettre(i):
         if s.get("lettres", 0) >= MAX_LETTRES_PAR_SESSION:
             return jsonify(erreur=f"Limite de {MAX_LETTRES_PAR_SESSION} lettres atteinte pour cette visite."), 429
         s["lettres"] = s.get("lettres", 0) + 1
-    try:
-        return jsonify(rediger_lettre(s["cv"], s["offres"][i]))
-    except Exception as exc:  # noqa: BLE001
-        print(f"Erreur lettre : {exc}")
-        return jsonify(erreur="La lettre n'a pas pu être rédigée, réessayez dans un instant."), 502
+    # application/x-ndjson n'est pas compressé par Caddy (encode gzip) : rien n'est retenu
+    # en route, chaque morceau arrive tout de suite dans la page.
+    return Response(flux_lettre(s["cv"], s["offres"][i]), mimetype="application/x-ndjson",
+                    headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
 
 @app.route("/api/effacer", methods=["POST"])
@@ -1564,15 +1601,49 @@ async function analyser(i, btn, zone) {
 // Elle n'est enregistrée nulle part : fermer la page l'efface.
 async function rediger(i, btn, zone) {
   btn.disabled = true; btn.textContent = 'Rédaction en cours {{ attente_lettre }}...';
+  const depart = Date.now();
+  let etape = 'L\'IA lit votre CV et l\'offre';
+  const minuteur = setInterval(() => {
+    btn.textContent = `${etape}... ${Math.round((Date.now() - depart) / 1000)} s`;
+  }, 1000);
+  const texte = el('textarea', { class: 'lettre', rows: '18', 'aria-label': 'Lettre de motivation (modifiable)' });
   try {
     const r = await fetch(`api/lettre/${i}`, { method: 'POST' });
-    const d = await r.json();
-    if (!r.ok) { zone.replaceChildren(el('div', { class: 'erreur' }, d.erreur)); btn.textContent = 'Réessayer'; btn.disabled = false; return; }
-    const texte = el('textarea', { class: 'lettre', rows: '18', 'aria-label': 'Lettre de motivation (modifiable)' });
-    texte.value = d.lettre;
+    if (!r.ok) {
+      let msg = 'La lettre n\'a pas pu être rédigée, réessayez dans un instant.';
+      try { msg = (await r.json()).erreur || msg; } catch {}
+      clearInterval(minuteur);
+      zone.replaceChildren(el('div', { class: 'erreur' }, msg)); btn.textContent = 'Réessayer'; btn.disabled = false; return;
+    }
+    // Réponse au fil de l'eau : une ligne JSON par morceau de texte.
+    texte.readOnly = true;
+    const lecteur = r.body.getReader(), decodeur = new TextDecoder();
+    let tampon = '', fin = null;
+    for (;;) {
+      const { value, done } = await lecteur.read();
+      if (done) break;
+      tampon += decodeur.decode(value, { stream: true });
+      let n;
+      while ((n = tampon.indexOf('\n')) >= 0) {
+        const ligne = tampon.slice(0, n).trim(); tampon = tampon.slice(n + 1);
+        if (!ligne) continue;
+        const d = JSON.parse(ligne);
+        if (d.debut !== undefined) { texte.value = d.debut; zone.replaceChildren(texte); }
+        else if (d.t !== undefined) {
+          etape = 'L\'IA écrit la lettre';
+          const enBas = texte.scrollTop + texte.clientHeight >= texte.scrollHeight - 30;
+          texte.value += d.t;
+          if (enBas) texte.scrollTop = texte.scrollHeight;
+        }
+        else if (d.lettre !== undefined) fin = d;
+      }
+    }
+    clearInterval(minuteur);
+    if (!fin) throw new Error('réponse incomplète');
+    texte.readOnly = false; texte.value = fin.lettre; texte.scrollTop = 0;
     const info = el('p', { class: 'petit', style: 'margin:6px 0' },
-      (d.ia ? 'Proposition rédigée par l\'IA à partir de votre CV : relisez-la et corrigez-la. '
-            : 'Lettre modèle (sans IA) : complétez les passages entre crochets. ') +
+      (fin.ia ? 'Proposition rédigée par l\'IA à partir de votre CV : relisez-la et corrigez-la. '
+              : 'Lettre modèle (sans IA) : complétez les passages entre crochets. ') +
       'Remplacez les éléments [entre crochets] par vos coordonnées. Rien n\'est enregistré : copiez-la avant de fermer la page.');
     const copier = el('button', { type: 'button', class: 'btn btn-plein', style: 'font-size:1rem;min-height:48px' }, 'Copier la lettre');
     copier.addEventListener('click', async () => {
@@ -1589,7 +1660,11 @@ async function rediger(i, btn, zone) {
     });
     zone.replaceChildren(info, texte, el('div', { class: 'actions-lettre' }, copier, telecharger));
     btn.remove();
-  } catch { btn.textContent = 'Réessayer'; btn.disabled = false; }
+  } catch {
+    clearInterval(minuteur);
+    zone.replaceChildren(el('div', { class: 'erreur' }, 'La rédaction a été interrompue (connexion coupée ?).'));
+    btn.textContent = 'Réessayer'; btn.disabled = false;
+  }
 }
 
 function effacer() { navigator.sendBeacon('api/effacer'); }

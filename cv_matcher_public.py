@@ -746,7 +746,7 @@ print("=" * 60)
 @app.route("/")
 def accueil():
     return render_template_string(PAGE, backend=MOTEUR, ttl=SESSION_TTL_MIN, synchro=texte_synchro(),
-                                  moteur=MOTEUR_LIBELLE, version=VERSION,
+                                  moteur=MOTEUR_LIBELLE, version=VERSION, max_mo=MAX_CV_MO,
                                   attente={"ollama": "(1 à 3 minutes)", "claude": "(quelques secondes)"}
                                   .get(MOTEUR, ""))
 
@@ -1149,11 +1149,37 @@ $('cp').addEventListener('input', () => { coords = null; $('geo-info').textConte
 
 function erreur(id, msg) { const el = $(id); el.textContent = msg; el.classList.remove('cache'); }
 
+// Une photo de téléphone pèse souvent 4 à 10 Mo : au-delà de la limite, le serveur
+// coupe l'envoi et le navigateur n'affiche qu'une « connexion impossible ».
+// On réduit donc les photos ici, avant l'envoi (largement assez net pour la lecture).
+const MAX_OCTETS = {{ max_mo }} * 1024 * 1024;
+async function preparerCv(fichier) {
+  if (!fichier.type.startsWith('image/') || fichier.size < 1.5 * 1024 * 1024) return fichier;
+  try {
+    const img = await createImageBitmap(fichier, { imageOrientation: 'from-image' });
+    const echelle = Math.min(1, 2800 / Math.max(img.width, img.height));
+    const toile = document.createElement('canvas');
+    toile.width = Math.round(img.width * echelle);
+    toile.height = Math.round(img.height * echelle);
+    toile.getContext('2d').drawImage(img, 0, 0, toile.width, toile.height);
+    const blob = await new Promise(ok => toile.toBlob(ok, 'image/jpeg', 0.85));
+    if (!blob) return fichier;
+    return new File([blob], fichier.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+  } catch { return fichier; }   // navigateur trop ancien : le serveur dira si c'est trop lourd
+}
+
 $('formulaire').addEventListener('submit', async e => {
   e.preventDefault();
   $('erreur-depot').classList.add('cache');
+  if (!$('cv').files[0]) { erreur('erreur-depot', 'Choisissez d\'abord votre CV.'); return; }
+  const cv = await preparerCv($('cv').files[0]);
+  if (cv.size > MAX_OCTETS) {
+    erreur('erreur-depot', `Fichier trop lourd (${(cv.size / 1048576).toFixed(1)} Mo, maximum {{ max_mo }} Mo). ` +
+      'Pour un PDF, réenregistrez-le en « taille réduite » ou envoyez une photo du CV.');
+    return;
+  }
   const fd = new FormData();
-  fd.append('cv', $('cv').files[0]);
+  fd.append('cv', cv);
   fd.append('rayon', rayon);
   fd.append('mots', $('mots').value);
   fd.append('nb', nombre);
@@ -1169,7 +1195,10 @@ $('formulaire').addEventListener('submit', async e => {
     const data = await r.json();
     if (!r.ok) { erreur('erreur-depot', data.erreur || 'Erreur inattendue.'); return; }
     afficherResultats(data);
-  } catch { erreur('erreur-depot', 'Connexion impossible, réessayez.'); }
+  } catch (ex) {
+    console.error(ex);
+    erreur('erreur-depot', 'Connexion impossible, réessayez. Si cela se répète, essayez un fichier plus léger.');
+  }
   finally { bouton.disabled = false; bouton.textContent = 'Analyser mon CV'; }
 });
 

@@ -968,6 +968,56 @@ def trop_gros(_):
 
 
 # ============================================================================
+# Appli installable (PWA) : Chrome propose « Installer l'application »
+# ============================================================================
+@app.route("/manifest.webmanifest")
+def manifeste():
+    reponse = jsonify({
+        "id": "./", "start_url": "./", "scope": "./",
+        "name": "CV Matcher", "short_name": "CV Matcher",
+        "description": "Comparez votre CV aux offres d'emploi du Forem près de chez vous.",
+        "lang": "fr", "display": "standalone", "orientation": "portrait",
+        "theme_color": "#0B5E57", "background_color": "#F6F5F1",
+        "icons": [
+            {"src": "static/icone-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "static/icone-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "static/icone-maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+            {"src": "static/icone-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+        ],
+    })
+    reponse.mimetype = "application/manifest+json"
+    return reponse
+
+
+# Service worker minimal : il rend l'appli installable et affiche une page
+# « hors connexion ». Il ne met RIEN en cache : ni CV, ni résultats, ni page.
+SERVICE_WORKER = r"""
+const HORS_LIGNE = `<!doctype html><html lang="fr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>CV Matcher</title>
+<body style="font-family:system-ui,sans-serif;background:#F6F5F1;color:#1C2430;padding:32px;text-align:center">
+<h2 style="color:#0B5E57">CV Matcher est injoignable</h2>
+<p>Vérifiez votre connexion Internet, puis réessayez.</p>
+<p><a href="./" style="display:inline-block;background:#0B5E57;color:#fff;padding:14px 28px;
+border-radius:12px;text-decoration:none;font-weight:bold">Réessayer</a></p></body></html>`;
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', e => {
+  if (e.request.mode !== 'navigate') return;          // le reste va directement au réseau
+  e.respondWith(fetch(e.request).catch(() =>
+    new Response(HORS_LIGNE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })));
+});
+"""
+
+
+@app.route("/sw.js")
+def service_worker():
+    reponse = make_response(SERVICE_WORKER)
+    reponse.mimetype = "text/javascript"
+    reponse.headers["Cache-Control"] = "no-cache"
+    return reponse
+
+
+# ============================================================================
 # Page web (une seule page, tout se passe en JavaScript)
 # ============================================================================
 PAGE = r"""<!doctype html>
@@ -976,6 +1026,10 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CV Matcher</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0B5E57">
+<link rel="icon" type="image/png" sizes="192x192" href="static/icone-192.png">
+<link rel="apple-touch-icon" href="static/apple-touch-icon.png">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
       integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
@@ -1048,6 +1102,8 @@ PAGE = r"""<!doctype html>
       L'analyse est faite sur notre serveur : votre CV n'est transmis à aucun service extérieur.
       {% endif %}
     </div>
+    <p id="bloc-installer" class="cache" style="margin-top:12px">
+      <button type="button" class="btn btn-contour" id="installer">Installer l'appli sur ce téléphone</button></p>
 
     <form id="formulaire">
       <div class="carte">
@@ -1364,6 +1420,20 @@ $('recommencer').addEventListener('click', () => {
 
 // Fermeture de l'onglet / de la page : effacement immédiat du cache
 window.addEventListener('pagehide', effacer);
+
+// Appli installable : bouton « Installer l'appli » quand le navigateur le permet
+let invitation = null;
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault(); invitation = e; $('bloc-installer').classList.remove('cache');
+});
+$('installer').addEventListener('click', async () => {
+  if (!invitation) return;
+  invitation.prompt();
+  await invitation.userChoice;
+  invitation = null; $('bloc-installer').classList.add('cache');
+});
+window.addEventListener('appinstalled', () => $('bloc-installer').classList.add('cache'));
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 </script>
 </body>
 </html>

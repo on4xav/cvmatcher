@@ -8,6 +8,7 @@ Application web (Flask) qui compare un CV aux offres d'emploi publiques du Forem
 - **Classement local** : métier, vocabulaire (TF-IDF) et exigences (permis, VCA, langues…).
 - **Analyse détaillée** d'une offre : IA locale Ollama, API Claude, ou mots-clés sans IA.
 - **CV scannés / photos** : OCR local avec Tesseract (facultatif).
+- **Installable sur téléphone** (PWA) depuis Chrome.
 
 ## Installation (Linux / Raspberry Pi)
 
@@ -46,7 +47,17 @@ stocké dans `/etc/caddy/duckdns.env`), sans les ports 80/443. CV Matcher repass
 `HOST=127.0.0.1` : il n'est plus joignable qu'en HTTPS. Sur la box, rediriger le port TCP
 8443 vers le Raspberry. Adresse : `https://ton-nom.duckdns.org:8443`.
 
-## Appli Android (Obtainium)
+## Appli sur téléphone (PWA, recommandé)
+
+Le site est installable comme une appli (HTTPS requis) : dans Chrome, bouton
+« Installer l'appli sur ce téléphone » sur la page, ou menu ⋮ → « Installer l'application ».
+Icône sur l'écran d'accueil, plein écran, toujours à jour, aucun avertissement Play Protect.
+Le service worker (`/sw.js`) n'affiche qu'une page « hors connexion » : il ne met rien en cache.
+
+## Appli Android (Obtainium) — remplacée par la PWA
+
+Google Play Protect bloque cet APK (« Appli dangereuse bloquée ») : appli inconnue, signée
+avec une clé personnelle, qui affiche un site sur duckdns.org. Conservé pour mémoire.
 
 `android/` contient une appli qui affiche le site en plein écran, avec le choix du CV
 (fichier PDF ou photo prise avec l'appareil photo), la position du téléphone, et les offres

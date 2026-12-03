@@ -48,7 +48,8 @@ jobs:
 
       - name: Clé de signature absente
         if: env.KEYSTORE_BASE64 == ''
-        run: echo "::warning::Secrets de signature absents : APK compilé mais non signé, pas de release. Lancer android/creer_cle.ps1."
+        run: |
+          echo "::warning::Secrets de signature absents - APK compilé mais non signé, pas de release. Lancer android/creer_cle.ps1."
 
       - name: Renommer l'APK
         if: env.KEYSTORE_BASE64 != ''

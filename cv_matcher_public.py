@@ -253,6 +253,11 @@ ODWB_EXPORT_URL = ODWB_URL.rsplit("/records", 1)[0] + "/exports/json"
 ODWB_APIKEY = os.environ.get("ODWB_APIKEY")  # facultatif : compte gratuit odwb.be = quota plus large
 OFFRES_FICHIER = Path(os.environ.get("OFFRES_FICHIER", BASE_DIR / "offres_cache.json"))
 OFFRES_MAJ_HEURES = float(os.environ.get("OFFRES_MAJ_HEURES", "6"))
+# Heure fixe (0 à 23, heure locale) du téléchargement quotidien. Le site ODWB limite
+# le nombre de téléchargements par jour, pour tout le monde : tôt le matin, le quota
+# n'est pas encore entamé et les offres de la veille sont là avant les visiteurs.
+# Vide = toutes les OFFRES_MAJ_HEURES heures, comme avant.
+OFFRES_MAJ_HEURE = os.environ.get("OFFRES_MAJ_HEURE", "5").strip()
 
 OFFRES: list[dict] = []
 OFFRES_MAJ: float = 0.0
@@ -341,11 +346,29 @@ def telecharger_offres() -> bool:
         return False
 
 
+def derniere_echeance(maintenant: float) -> float:
+    """Dernier passage de l'heure fixe OFFRES_MAJ_HEURE (aujourd'hui ou hier)."""
+    from datetime import datetime, timedelta
+    h = min(23, max(0, int(OFFRES_MAJ_HEURE)))
+    now = datetime.fromtimestamp(maintenant)
+    echeance = now.replace(hour=h, minute=0, second=0, microsecond=0)
+    if echeance > now:
+        echeance -= timedelta(days=1)
+    return echeance.timestamp()
+
+
+def offres_a_mettre_a_jour(maintenant: float) -> bool:
+    if not OFFRES_MAJ:
+        return True
+    if OFFRES_MAJ_HEURE.isdigit():
+        return OFFRES_MAJ < derniere_echeance(maintenant)
+    return (maintenant - OFFRES_MAJ) / 3600 >= OFFRES_MAJ_HEURES
+
+
 def mise_a_jour_offres_en_boucle():
     _charger_fichier_offres()
     while True:
-        age_h = (time.time() - OFFRES_MAJ) / 3600 if OFFRES_MAJ else 1e9
-        if age_h >= OFFRES_MAJ_HEURES:
+        if offres_a_mettre_a_jour(time.time()):
             ok = telecharger_offres()
             time.sleep(60 if ok else 30 * 60)  # en cas d'échec : réessai dans 30 min
         else:

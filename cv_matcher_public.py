@@ -1253,6 +1253,101 @@ def flux_resume(offre: dict):
                  "ia": False})
 
 
+# ============================================================================
+# Classement affiné par Claude (second temps de la recherche)
+# Le calcul par mots fait le premier tri ; Claude relit ensuite les meilleures
+# offres avec le CV et les note sur 100. Il comprend les métiers proches (un
+# électromécanicien peut convenir pour de la maintenance) que les mots ratent.
+# Seulement avec l'API Claude (rapide) ; en cas de panne, le classement par mots reste.
+# ============================================================================
+AFFINER_IA = os.environ.get("AFFINER_IA", "1").strip() != "0"
+AFFINER_OFFRES = int(os.environ.get("AFFINER_OFFRES", "60"))   # offres relues par l'IA
+AFFINER_LOT = 20                                                # offres par appel (appels en parallèle)
+AFFINER_SCHEMA = {
+    "type": "object",
+    "properties": {"offres": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"id": {"type": "integer"}, "score": {"type": "integer"}, "raison": {"type": "string"}},
+        "required": ["id", "score", "raison"], "additionalProperties": False}}},
+    "required": ["offres"], "additionalProperties": False}
+PROMPT_AFFINER = """Tu es conseiller emploi en Belgique. Voici le CV d'une personne et des offres
+d'emploi proches de chez elle. Pour CHAQUE offre, estime de 0 à 100 à quel point elle lui convient.
+
+Juge le travail réel, pas les mots du titre : un métier proche ou des compétences transférables
+comptent (ex. électromécanicien pour de la maintenance). Baisse la note si une exigence
+bloquante manque dans le CV (permis, diplôme, langue, certificat obligatoire) ou si le niveau
+est très différent (débutant / cadre). 80 et plus : convient très bien ; 50 à 79 : à considérer ;
+moins de 50 : peu adapté.
+
+Pour chaque offre, « raison » : une phrase de 20 mots au plus, adressée à la personne
+(« vous »), qui dit pourquoi. Ne cite jamais son nom ni ses coordonnées.
+
+CV :
+---
+{cv}
+---
+
+Offres :
+{offres}"""
+
+
+def _noter_lot(cv: str, lot: list) -> dict:
+    """{indice: (note, raison)} pour un lot de (indice, offre)."""
+    textes = "\n\n".join(
+        f"[id {k}] {o['titre']} ({o.get('employeur') or 'employeur non précisé'})\n"
+        f"{' '.join(o.get('description', '').split())[:450]}" for k, o in lot)
+    reponse = _client_claude().with_options(timeout=40, max_retries=1).messages.create(
+        model=CLAUDE_MODEL, max_tokens=4000,
+        output_config={"effort": EFFORT_CLAUDE, "format": {"type": "json_schema", "schema": AFFINER_SCHEMA}},
+        messages=[{"role": "user", "content": PROMPT_AFFINER.format(cv=cv, offres=textes)}])
+    if reponse.stop_reason == "refusal":
+        raise RuntimeError("demande refusée par Claude")
+    data = json.loads("".join(b.text for b in reponse.content if b.type == "text"))
+    ids = {k for k, _ in lot}
+    notes = {}
+    for x in data.get("offres", []):
+        k = x.get("id")
+        if k in ids:
+            notes[k] = (max(1, min(99, int(x.get("score", 0)))), " ".join(str(x.get("raison", "")).split())[:200])
+    return notes
+
+
+def affiner_classement(cv_texte: str, offres: list[dict], limite: int) -> tuple[list[dict], bool]:
+    """offres : déjà triées par classer(). Renvoie (offres à afficher, affiné par l'IA ?)."""
+    if MOTEUR != "claude" or not AFFINER_IA or not offres:
+        return offres[:limite], False
+    from concurrent.futures import ThreadPoolExecutor
+    candidats = list(enumerate(offres[:AFFINER_OFFRES]))
+    lots = [candidats[k:k + AFFINER_LOT] for k in range(0, len(candidats), AFFINER_LOT)]
+    cv = cv_pour_llm(cv_texte)[:4000]
+
+    def noter(lot):
+        try:
+            return _noter_lot(cv, lot)
+        except Exception as exc:  # noqa: BLE001 — un lot raté garde le classement par mots
+            print(f"Erreur IA classement : {exc}")
+            return {}
+
+    notes = {}
+    with ThreadPoolExecutor(max_workers=len(lots)) as pool:
+        for n in pool.map(noter, lots):
+            notes.update(n)
+    if not notes:
+        return offres[:limite], False
+    notees, autres = [], []
+    for k, o in enumerate(offres):
+        if k in notes:
+            note, raison = notes[k]
+            o["pourquoi"] = (f"{raison} " if raison else "") + f"(Score par mots-clés : {o['pct']} %.)"
+            o["pct"] = note
+            o["niveau"] = 3 if note >= 70 else 2 if note >= 45 else 1
+            notees.append(o)
+        else:
+            autres.append(o)
+    notees.sort(key=lambda o: o["pct"], reverse=True)
+    return (notees + autres)[:limite], True
+
+
 MOTEUR = detecter_moteur()
 MOTEUR_LIBELLE = {"ollama": f"IA locale ({OLLAMA_MODEL})", "claude": f"IA Claude ({CLAUDE_MODEL})"
                   }.get(MOTEUR, "par mots-clés (sans IA)")
@@ -1288,6 +1383,8 @@ print("=" * 60)
 @app.route("/")
 def accueil():
     return render_template_string(PAGE, backend=MOTEUR, ttl=SESSION_TTL_MIN, synchro=texte_synchro(),
+                                  attente_recherche=(" — le classement est ensuite affiné par l’IA"
+                                                     if MOTEUR == "claude" and AFFINER_IA else ""),
                                   moteur=MOTEUR_LIBELLE, version=VERSION, max_mo=MAX_CV_MO,
                                   attente={"ollama": "(1 à 3 minutes)", "claude": "(quelques secondes)"}
                                   .get(MOTEUR, ""),
@@ -1462,7 +1559,13 @@ def api_analyser():
         print(f"Erreur offres : {exc}")
         return jsonify(erreur="Les offres sont en cours de chargement, réessayez dans quelques minutes."), 503
     nb_trouvees = len(offres)
-    offres = classer(cv_texte, offres, nb_voulu)
+    affine = False
+    if MOTEUR == "claude" and AFFINER_IA:
+        # Premier tri par mots sur plus d'offres, puis Claude relit les meilleures
+        offres, affine = affiner_classement(cv_texte, classer(cv_texte, offres, max(nb_voulu, AFFINER_OFFRES)),
+                                            nb_voulu)
+    else:
+        offres = classer(cv_texte, offres, nb_voulu)
 
     # 4. Cache en mémoire, lié à un identifiant aléatoire
     effacer_session(request.cookies.get(COOKIE))
@@ -1471,7 +1574,7 @@ def api_analyser():
         SESSIONS[sid] = {"cv": cv_texte, "offres": offres, "analyses": 0, "vu": time.time()}
 
     reponse = make_response(jsonify(
-        lieu=nom_lieu, rayon=rayon, nb=len(offres), nb_trouvees=nb_trouvees,
+        lieu=nom_lieu, rayon=rayon, nb=len(offres), nb_trouvees=nb_trouvees, affine=affine,
         synchro=texte_synchro(), centre=[round(lat, 3), round(lon, 3)],
         offres=[{k: o.get(k) for k in ("titre", "lieu", "km", "contrat", "employeur", "lien",
                                         "niveau", "pct", "pos", "pourquoi")}
@@ -1775,8 +1878,8 @@ PAGE = r"""<!doctype html>
       Il reste en mémoire le temps de votre visite et est effacé dès que vous fermez la page
       (au plus tard après {{ ttl }} minutes d'inactivité).
       {% if backend == 'claude' %}
-      Pour l'analyse détaillée d'une offre et la lettre de motivation, le texte du CV est transmis
-      au service d'IA Claude (Anthropic), sans votre e-mail, votre téléphone ni votre adresse.
+      Pour classer les offres, les analyser et rédiger la lettre de motivation, le texte du CV est
+      transmis au service d'IA Claude (Anthropic), sans votre e-mail, votre téléphone ni votre adresse.
       {% else %}
       L'analyse est faite sur notre serveur : votre CV n'est transmis à aucun service extérieur.
       {% endif %}
@@ -1933,7 +2036,7 @@ $('formulaire').addEventListener('submit', async e => {
 
   const bouton = $('envoyer');
   bouton.disabled = true;
-  bouton.textContent = 'Analyse en cours... (un CV scanné peut prendre jusqu\'à une minute)';
+  bouton.textContent = 'Analyse en cours... (un CV scanné peut prendre jusqu\'à une minute{{ attente_recherche }})';
   // Chaque étape a son propre message (avec le détail technique entre parenthèses),
   // pour savoir où ça coince : lecture du fichier, réseau, réponse du serveur ou affichage.
   const detail = ex => ` (${ex && ex.name || 'Erreur'} : ${ex && ex.message || ex})`;
@@ -1975,7 +2078,7 @@ function afficherResultats(data) {
   const affichees = data.nb < data.nb_trouvees ? `Les ${data.nb} meilleures sur ${data.nb_trouvees} offres`
                                                : `${data.nb} offre${data.nb > 1 ? 's' : ''}`;
   $('titre-res').textContent = `${affichees} à moins de ${data.rayon} km de ${data.lieu}`;
-  $('synchro-res').textContent = data.synchro || '';
+  $('synchro-res').textContent = (data.affine ? 'Classement affiné par l\'IA · ' : '') + (data.synchro || '');
   const liste = $('liste'); liste.innerHTML = '';
   if (!data.nb) liste.append(el('p', {}, 'Aucune offre trouvée : essayez une distance plus grande ou sans mot-clé.'));
   data.offres.forEach((o, i) => {

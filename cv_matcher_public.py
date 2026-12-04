@@ -929,6 +929,7 @@ def _analyser(cv_texte: str, offre: dict) -> dict:
 # Les coordonnées ne passent jamais par l'IA : elles sont lues dans le CV ici même
 # (sans IA) et placées dans l'en-tête. Ce qui n'est pas trouvé reste [entre crochets].
 MAX_LETTRES_PAR_SESSION = int(os.environ.get("MAX_LETTRES", "5"))
+MAX_RESUMES_PAR_SESSION = int(os.environ.get("MAX_RESUMES", "15"))
 MOIS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
         "septembre", "octobre", "novembre", "décembre")
 
@@ -1192,6 +1193,66 @@ def flux_lettre(cv_texte: str, offre: dict):
     yield ligne({"lettre": entete + corps + f"\n\n{nom or '[Prénom Nom]'}\n", "ia": ia})
 
 
+# ============================================================================
+# Résumé d'une annonce : missions, profil et conditions, lus dans le texte complet
+# de l'offre chez le Forem. Le score de correspondance ne voit qu'un extrait de
+# l'annonce : le résumé permet de juger soi-même une offre mal notée.
+# Le CV n'est pas envoyé : seule l'annonce (publique) est résumée.
+# ============================================================================
+PROMPT_RESUME = """Tu es conseiller emploi en Belgique. Résume en français cette offre d'emploi
+pour un demandeur d'emploi qui hésite à postuler.
+
+Offre :
+Poste : {titre}
+Employeur : {employeur}
+Lieu : {lieu}
+Contrat : {contrat}
+Texte de l'annonce : {description}
+
+Présente le résumé exactement ainsi, en texte simple (pas de gras, pas de titre) :
+Le poste : une ou deux phrases sur ce que fait la personne au quotidien.
+Missions :
+- 3 à 5 missions principales
+Profil demandé :
+- 2 à 5 exigences (diplôme, expérience, permis, langues, certificats…)
+Conditions : contrat, horaire, salaire et avantages s'ils sont indiqués.
+
+Environ 120 à 180 mots. Reprends uniquement ce qui est écrit dans l'annonce :
+n'invente rien, et si une information manque, ne la mentionne pas."""
+RESUME_LONGUEUR = 400          # tokens max de la réponse
+RESUME_DESCRIPTION = 3500      # caractères de l'annonce lus par l'IA
+
+
+def flux_resume(offre: dict):
+    """Lignes JSON : {"t": morceau} pendant que l'IA écrit, puis {"resume": texte, "ia": bool}.
+    Sans IA (ou en panne) : le texte de l'annonce tel que le Forem le donne."""
+    def ligne(obj):
+        return json.dumps(obj, ensure_ascii=False) + "\n"
+
+    offre = offre_complete(offre)
+    if MOTEUR in ("ollama", "claude"):
+        prompt = PROMPT_RESUME.format(
+            titre=offre["titre"], employeur=offre.get("employeur") or "non précisé",
+            lieu=offre.get("lieu") or "non précisé", contrat=offre.get("contrat") or "non précisé",
+            description=offre["description"][:RESUME_DESCRIPTION])
+        try:
+            flux = (_flux_ollama(prompt, RESUME_LONGUEUR, 0.2, 3072) if MOTEUR == "ollama"
+                    else _flux_claude(prompt, RESUME_LONGUEUR))
+            morceaux = []
+            for m in flux:
+                morceaux.append(m)
+                yield ligne({"t": m})
+            texte = re.sub(r"\*\*|^#+\s*", "", "".join(morceaux), flags=re.M).strip()
+            if len(texte) > 80:
+                yield ligne({"resume": texte, "ia": True})
+                return
+        except Exception as exc:  # noqa: BLE001 — l'IA en panne ne doit pas bloquer la personne
+            print(f"Erreur IA résumé ({MOTEUR}) : {exc} -> texte de l'annonce")
+    texte = offre["description"] if offre.get("detail") else offre.get("description", "")
+    yield ligne({"resume": texte.strip()[:RESUME_DESCRIPTION] or "Texte de l'annonce indisponible.",
+                 "ia": False})
+
+
 MOTEUR = detecter_moteur()
 MOTEUR_LIBELLE = {"ollama": f"IA locale ({OLLAMA_MODEL})", "claude": f"IA Claude ({CLAUDE_MODEL})"
                   }.get(MOTEUR, "par mots-clés (sans IA)")
@@ -1231,6 +1292,8 @@ def accueil():
                                   attente={"ollama": "(1 à 3 minutes)", "claude": "(quelques secondes)"}
                                   .get(MOTEUR, ""),
                                   attente_lettre={"ollama": "(environ 2 minutes)", "claude": "(quelques secondes)"}
+                                  .get(MOTEUR, ""),
+                                  attente_resume={"ollama": "(environ 1 minute)", "claude": "(quelques secondes)"}
                                   .get(MOTEUR, ""))
 
 
@@ -1512,26 +1575,47 @@ def api_lettre(i):
     if t is None:
         return jsonify(erreur=f"Limite de {MAX_LETTRES_PAR_SESSION} lettres atteinte pour cette visite."), 429
     if nouveau:
-        # Rédigée à part : si la page se coupe (écran en veille), la lettre se termine
-        # quand même et le prochain essai la reçoit sans tout recalculer.
-        cv, offre = s["cv"], s["offres"][i]
+        _en_fond(t, flux_lettre(s["cv"], s["offres"][i]), "lettre")
+    return _reponse_flux(t)
 
-        def rediger():
-            ia = False
-            try:
-                for ligne in flux_lettre(cv, offre):
-                    if ligne.startswith('{"lettre"'):
-                        ia = json.loads(ligne).get("ia", False)
-                    t.ajouter(ligne)
-            except Exception as exc:  # noqa: BLE001
-                print(f"Erreur lettre : {exc}")
-            t.terminer(refaire=not ia)      # lettre modèle (IA en panne) : on réessaiera l'IA
 
-        threading.Thread(target=rediger, daemon=True).start()
+def _en_fond(t: Travail, flux, cle: str):
+    """Rédige à part : si la page se coupe (écran en veille), le texte se termine
+    quand même et le prochain essai le reçoit sans tout recalculer."""
+    def travailler():
+        ia = False
+        try:
+            for ligne in flux:
+                if ligne.startswith('{"' + cle + '"'):
+                    ia = json.loads(ligne).get("ia", False)
+                t.ajouter(ligne)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Erreur {cle} : {exc}")
+        t.terminer(refaire=not ia)          # fait sans IA (IA en panne) : on réessaiera l'IA
+
+    threading.Thread(target=travailler, daemon=True).start()
+
+
+def _reponse_flux(t: Travail) -> Response:
     # application/x-ndjson n'est pas compressé par Caddy (encode gzip) : rien n'est retenu
     # en route, chaque morceau arrive tout de suite dans la page.
     return Response(t.suivre(), mimetype="application/x-ndjson",
                     headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+
+@app.route("/api/resume/<int:i>", methods=["POST"])
+def api_resume(i):
+    s = session_courante()
+    if not s:
+        return jsonify(erreur="Session expirée : vos données ont été effacées. Rechargez votre CV."), 410
+    if not 0 <= i < len(s["offres"]):
+        return jsonify(erreur="Offre inconnue."), 404
+    t, nouveau = _travail(s, "travaux_resume", i, MAX_RESUMES_PAR_SESSION, "resumes")
+    if t is None:
+        return jsonify(erreur=f"Limite de {MAX_RESUMES_PAR_SESSION} résumés atteinte pour cette visite."), 429
+    if nouveau:
+        _en_fond(t, flux_resume(s["offres"][i]), "resume")
+    return _reponse_flux(t)
 
 
 @app.route("/api/effacer", methods=["POST"])
@@ -1674,6 +1758,8 @@ PAGE = r"""<!doctype html>
   textarea.lettre { width:100%; box-sizing:border-box; font:inherit; font-size:.95rem; line-height:1.45;
                     padding:12px; border:1px solid var(--bord); border-radius:12px; background:#fff; color:var(--texte); }
   .actions-lettre { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
+  .resume { white-space:pre-wrap; overflow-wrap:anywhere; font-size:.95rem; line-height:1.45; padding:12px;
+            border:1px solid var(--bord); border-radius:12px; background:#fff; color:var(--texte); margin-bottom:4px; }
   .erreur { background:#FBEAE4; color:#7A2E12; border-radius:10px; padding:10px 12px; margin-top:12px; }
   .cache { display:none; }
   a { color:var(--vert); }
@@ -1897,6 +1983,10 @@ function afficherResultats(data) {
     const zone = el('div');
     const btn = el('button', { type: 'button', class: 'btn btn-contour' }, 'Analyser cette offre');
     btn.addEventListener('click', () => analyser(i, btn, zone));
+    const zoneResume = el('div');
+    const btnResume = el('button', { type: 'button', class: 'btn btn-contour', style: 'margin-bottom:8px' },
+                         'Résumé de l\'annonce');
+    btnResume.addEventListener('click', () => resumer(i, btnResume, zoneResume));
     const voirCarte = el('button', { type: 'button', class: 'lien-carte' }, 'Voir sur la carte');
     voirCarte.addEventListener('click', () => montrerSurCarte(i));
     const fiche = el('article', { class: 'carte offre', id: `offre-${i}` },
@@ -1907,12 +1997,12 @@ function afficherResultats(data) {
           el('p', { class: 'petit', style: 'margin:4px 0 4px' }, infos),
           o.pos ? voirCarte : ''),
         el('div', { class: `pct p${o.niveau}`, 'aria-label': `Correspondance ${o.pct} pour cent` }, `${o.pct}%`)),
-      zone, btn);
+      zoneResume, btnResume, zone, btn);
     fiche.querySelector('.tete-offre').style.marginBottom = '10px';
     if (o.pourquoi) {
       const details = el('details', { class: 'pourquoi' },
         el('summary', {}, 'Pourquoi ce score ?'), el('p', {}, o.pourquoi));
-      fiche.insertBefore(details, zone);
+      fiche.insertBefore(details, zoneResume);
     }
     if (o.lien) fiche.append(el('p', { style: 'margin:10px 0 0' },
       el('a', { href: o.lien, target: '_blank', rel: 'noopener' }, 'Voir l\'offre sur le Forem ↗')));
@@ -2029,6 +2119,83 @@ async function analyser(i, btn, zone) {
     zone.replaceChildren(bloc, ...(blocPostuler.childElementCount ? [blocPostuler] : []), btnLettre, zoneLettre);
     btn.remove();
   } catch { btn.textContent = 'Réessayer'; btn.disabled = false; }
+}
+
+// Lit une réponse au fil de l'eau (une ligne JSON par morceau) ; appelle surMorceau(texte)
+// à chaque morceau et renvoie la dernière ligne (le texte final).
+async function lireFlux(r, surLigne) {
+  const lecteur = r.body.getReader(), decodeur = new TextDecoder();
+  let tampon = '', fin = null;
+  for (;;) {
+    const { value, done } = await lecteur.read();
+    if (done) break;
+    tampon += decodeur.decode(value, { stream: true });
+    let n;
+    while ((n = tampon.indexOf('\n')) >= 0) {
+      const ligne = tampon.slice(0, n).trim(); tampon = tampon.slice(n + 1);
+      if (!ligne) continue;
+      const d = JSON.parse(ligne);
+      if (surLigne(d)) fin = d;
+    }
+  }
+  return fin;
+}
+
+function boutonCopier(libelle, texte) {
+  const b = el('button', { type: 'button', class: 'btn btn-plein', style: 'font-size:1rem;min-height:48px' }, libelle);
+  b.addEventListener('click', async () => {
+    const valeur = typeof texte === 'function' ? texte() : texte;
+    try { await navigator.clipboard.writeText(valeur); }
+    catch {
+      const t = el('textarea'); t.value = valeur; document.body.append(t); t.select();
+      document.execCommand('copy'); t.remove();
+    }
+    b.textContent = 'Copié ✓'; setTimeout(() => b.textContent = libelle, 2000);
+  });
+  return b;
+}
+
+// Résumé de l'annonce : missions, profil et conditions, lus dans le texte complet du Forem.
+async function resumer(i, btn, zone) {
+  btn.disabled = true;
+  const depart = Date.now();
+  let etape = 'Lecture de l\'annonce';
+  btn.textContent = `${etape} {{ attente_resume }}...`;
+  const minuteur = setInterval(() => {
+    btn.textContent = `${etape}... ${Math.round((Date.now() - depart) / 1000)} s`;
+  }, 1000);
+  const boite = el('div', { class: 'resume', 'aria-live': 'polite' });
+  try {
+    const r = await fetch(`api/resume/${i}`, { method: 'POST' });
+    if (!r.ok) {
+      let msg = 'Le résumé n\'a pas pu être fait, réessayez dans un instant.';
+      try { msg = (await r.json()).erreur || msg; } catch {}
+      clearInterval(minuteur);
+      zone.replaceChildren(el('div', { class: 'erreur' }, msg)); btn.textContent = 'Réessayer'; btn.disabled = false; return;
+    }
+    const fin = await lireFlux(r, d => {
+      if (d.t !== undefined) {
+        if (!boite.isConnected) zone.replaceChildren(boite);
+        etape = 'L\'IA résume l\'annonce';
+        boite.textContent += d.t;
+        return false;
+      }
+      return d.resume !== undefined;
+    });
+    clearInterval(minuteur);
+    if (!fin) throw new Error('réponse incomplète');
+    boite.textContent = fin.resume;
+    const info = el('p', { class: 'petit', style: 'margin:6px 0' },
+      fin.ia ? 'Résumé rédigé par l\'IA à partir du texte de l\'annonce sur le Forem : vérifiez les détails sur l\'offre.'
+             : 'Texte de l\'annonce tel que le Forem le publie (résumé par l\'IA indisponible).');
+    zone.replaceChildren(el('strong', {}, 'Résumé de l\'annonce'), info, boite,
+                         el('div', { style: 'margin-top:8px' }, boutonCopier('Copier le résumé', () => boite.textContent)));
+    btn.remove();
+  } catch {
+    clearInterval(minuteur);
+    zone.replaceChildren(el('div', { class: 'erreur' }, 'Le résumé a été interrompu (connexion coupée ?).'));
+    btn.textContent = 'Réessayer'; btn.disabled = false;
+  }
 }
 
 // Lettre de motivation : rédigée par le serveur, modifiable ici, puis copiée ou téléchargée.

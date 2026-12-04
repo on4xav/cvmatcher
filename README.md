@@ -99,5 +99,6 @@ En production, publier derrière un proxy HTTPS (Apache) et garder **un seul pro
 | `LECTURES_SIMULTANEES` | `2` | lectures de CV (OCR) en parallèle |
 | `MAX_ANALYSES` | `10` | analyses IA max par session |
 | `MAX_LETTRES` | `5` | lettres de motivation max par session |
+| `MAX_RESUMES` | `15` | résumés d'annonce max par session |
 
 Une analyse ou une lettre déjà faite pendant la visite n'est pas recalculée (ni décomptée) : si la connexion se coupe pendant l'attente, « Réessayer » reprend le résultat.

@@ -258,6 +258,16 @@ OFFRES_MAJ_HEURES = float(os.environ.get("OFFRES_MAJ_HEURES", "6"))
 # n'est pas encore entamé et les offres de la veille sont là avant les visiteurs.
 # Vide = toutes les OFFRES_MAJ_HEURES heures, comme avant.
 OFFRES_MAJ_HEURE = os.environ.get("OFFRES_MAJ_HEURE", "5").strip()
+# Badge « Nouveau » : offre publiée aujourd'hui ou dans les N-1 jours précédents.
+OFFRES_NOUVELLES_JOURS = int(os.environ.get("OFFRES_NOUVELLES_JOURS", "2"))
+
+
+def est_nouvelle(publiee: str) -> bool:
+    from datetime import date, timedelta
+    try:
+        return date.fromisoformat(publiee) > date.today() - timedelta(days=OFFRES_NOUVELLES_JOURS)
+    except ValueError:
+        return False
 
 OFFRES: list[dict] = []
 OFFRES_MAJ: float = 0.0
@@ -308,6 +318,7 @@ def _convertir(rec: dict) -> dict | None:
         "etudes": _txt("niveauxetudes"),
         "experience": _txt("experiencerequise"),
         "regime": _txt("regimetravail"),
+        "publiee": str(rec.get("datedebutdiffusion") or "")[:10],     # AAAA-MM-JJ
     }
 
 
@@ -1576,8 +1587,9 @@ def api_analyser():
     reponse = make_response(jsonify(
         lieu=nom_lieu, rayon=rayon, nb=len(offres), nb_trouvees=nb_trouvees, affine=affine,
         synchro=texte_synchro(), centre=[round(lat, 3), round(lon, 3)],
-        offres=[{k: o.get(k) for k in ("titre", "lieu", "km", "contrat", "employeur", "lien",
-                                        "niveau", "pct", "pos", "pourquoi")}
+        offres=[{**{k: o.get(k) for k in ("titre", "lieu", "km", "contrat", "employeur", "lien",
+                                           "niveau", "pct", "pos", "pourquoi", "publiee")},
+                 "nouveau": est_nouvelle(o.get("publiee", ""))}
                 for o in offres],
     ))
     reponse.set_cookie(COOKIE, sid, httponly=True, secure=request.is_secure, samesite="Strict")
@@ -1855,6 +1867,8 @@ PAGE = r"""<!doctype html>
   .niveau { display:inline-block; padding:2px 10px; border-radius:12px; font-size:.8rem; font-weight:700; }
   .n3 { background:var(--vert-clair); color:var(--vert); } .n2 { background:#EEF0F2; color:#3B4655; }
   .n1 { background:#F4F1EA; color:#6A5A3A; }
+  .nouveau { display:inline-block; margin-left:6px; padding:2px 10px; border-radius:12px; font-size:.8rem;
+             font-weight:700; background:#D9480F; color:#fff; letter-spacing:.02em; }
   .analyse { background:var(--fond); border-radius:12px; padding:12px; margin-top:10px; font-size:.95rem; }
   .analyse ul { margin:4px 0 8px; padding-left:20px; }
   .ok { color:var(--vert); font-weight:700; } .ko { color:var(--rouge); font-weight:700; }
@@ -2082,7 +2096,9 @@ function afficherResultats(data) {
   const liste = $('liste'); liste.innerHTML = '';
   if (!data.nb) liste.append(el('p', {}, 'Aucune offre trouvée : essayez une distance plus grande ou sans mot-clé.'));
   data.offres.forEach((o, i) => {
-    const infos = [o.lieu, o.km != null ? o.km + ' km' : '', o.contrat, o.employeur].filter(Boolean).join(' · ');
+    const publiee = /^\d{4}-\d{2}-\d{2}$/.test(o.publiee || '')
+      ? 'publiée le ' + o.publiee.slice(8, 10) + '/' + o.publiee.slice(5, 7) : '';
+    const infos = [o.lieu, o.km != null ? o.km + ' km' : '', o.contrat, o.employeur, publiee].filter(Boolean).join(' · ');
     const zone = el('div');
     const btn = el('button', { type: 'button', class: 'btn btn-contour' }, 'Analyser cette offre');
     btn.addEventListener('click', () => analyser(i, btn, zone));
@@ -2096,6 +2112,7 @@ function afficherResultats(data) {
       el('div', { class: 'tete-offre' },
         el('div', {},
           el('span', { class: `niveau n${o.niveau}` }, NIVEAUX[o.niveau]),
+          o.nouveau ? el('span', { class: 'nouveau', title: 'Publiée ces derniers jours' }, 'Nouveau') : '',
           el('h3', {}, o.titre),
           el('p', { class: 'petit', style: 'margin:4px 0 4px' }, infos),
           o.pos ? voirCarte : ''),

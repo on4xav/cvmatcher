@@ -94,6 +94,7 @@ En production, publier derrière un proxy HTTPS (Apache) et garder **un seul pro
 | `HOST` / `PORT` | `127.0.0.1` / `8001` | adresse d'écoute |
 | `TRUST_PROXY` | `1` si HOST=127.0.0.1 | se fier aux en-têtes X-Forwarded-* |
 | `OFFRES_MAJ_HEURE` | `5` | heure fixe du téléchargement quotidien des offres (vide = toutes les `OFFRES_MAJ_HEURES` heures) |
+| `OFFRES_NOUVELLES_JOURS` | `2` | badge « Nouveau » sur les offres publiées depuis N jours (aujourd'hui et hier) |
 | `OFFRES_MAJ_HEURES` | `6` | fréquence de mise à jour des offres, si `OFFRES_MAJ_HEURE` est vide |
 | `MAX_CV_PAR_IP` / `FENETRE_IP_MIN` | `10` / `10` | envois de CV max par IP et par fenêtre |
 | `LECTURES_SIMULTANEES` | `2` | lectures de CV (OCR) en parallèle |

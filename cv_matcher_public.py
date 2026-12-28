@@ -598,7 +598,8 @@ def nettoyer_cv(cv_texte: str) -> str:
     adresses, dates. Le texte complet reste utilisé pour les exigences."""
     t = re.sub(r"\S+@\S+|https?://\S+|www\.\S+", " ", cv_texte)
     t = re.sub(r"(\+?\d[\d ./-]{7,}\d)", " ", t)                       # téléphones, périodes de dates
-    t = re.sub(r"^\s*(B-)?\d{4}\s+[A-ZÉÈ][\w' -]{1,30}\s*$", " ", t, flags=re.M)   # « 4141 Louveigné »
+    t = re.sub(r"^\s*(?:B-)?(\d{4})\s+([A-ZÉÈ][\w' -]{1,30})\s*$",                # « 4141 Louveigné »,
+               lambda m: " " if _cp_valide(m[1], m[2]) else m[0], t, flags=re.M)   # pas « 2019 Technicien »
     t = re.sub(r"^\s*(rue|avenue|av\.|chauss[ée]e|place|chemin|boulevard|bd|clos|all[ée]e|route|quai)\b.*$",
                " ", t, flags=re.M | re.I)                               # lignes d'adresse
     return t
@@ -997,7 +998,8 @@ def cv_pour_llm(cv_texte: str) -> str:
     if MOTEUR == "claude":
         # Les coordonnées (e-mail, téléphone, adresse) restent sur le serveur :
         # l'en-tête de la lettre est rempli ici, Claude n'en a pas besoin.
-        return re.sub(r"\n\s*\n+", "\n", nettoyer_cv(cv_texte)).strip()[:6000]
+        propre = nettoyer_cv(RE_TEL.sub(" ", retirer_adresse(cv_texte)))
+        return re.sub(r"\n\s*\n+", "\n", propre).strip()[:6000]
     texte = re.sub(r"\s+", " ", nettoyer_cv(cv_texte)).strip()
     cv = _sans_accents(cv_texte)
     acquis = [libelle for libelle, motifs in EXIGENCES if _dans_cv(libelle, motifs, cv)]
@@ -1210,6 +1212,61 @@ def extraire_coordonnees(cv_texte: str) -> dict:
         coord["cp"] = cp
         break
     return coord
+
+
+# Adresse : retirée du CV avant tout envoi à Claude, où qu'elle soit dans la ligne.
+# Un peu trop vaut mieux que pas assez : la page promet que l'adresse n'est pas transmise.
+_VOIES_SURES = (r"(?:rue|avenue|av[.]?|chauss[ée]e|chemin|boulevard|bd[.]?|all[ée]e|grand[- ]?route|quai|impasse|"
+                r"dr[eè]ve|sentier|hameau|thier|ruelle|venelle|esplanade)")
+_VOIES_AMBIGUES = r"(?:place|route|clos|square|voie|cour|r[ée]sidence|cit[ée])"       # aussi des mots de métier
+_NOM_VOIE = r"[^:,;|•·0-9]{2,45}?"
+_NUMERO = r"[0-9]{1,4}(?:[ ]?[A-Za-z])?(?![0-9A-Za-zÀ-ÿ])(?:[ ]*[/,-]?[ ]*(?:bte|bo[iî]te|bus|b)[.]?[ ]*[0-9A-Z]{1,4}(?![0-9A-Za-z])|/[0-9]{1,3})?"
+RE_ADRESSES = [
+    # « Rue des Tests 12 », « rue des Tests, n° 12 bte 3 »
+    re.compile(rf"(?<![A-Za-zÀ-ÿ]){_VOIES_SURES} +{_NOM_VOIE},? *(?:n[°o] *)?{_NUMERO}", re.I),
+    # « Place du Marché 12 », mais pas « mise en place de 12 machines »
+    re.compile(rf"(?<![A-Za-zÀ-ÿ]){_VOIES_AMBIGUES} +{_NOM_VOIE},? *(?:n[°o] *)?{_NUMERO}"
+               r"(?! +(?-i:(?!à |t[ée]l|gsm|belgique)[a-zà-ÿ]))", re.I),
+    # « 12, rue des Tests »
+    re.compile(rf"(?<![0-9]){_NUMERO} *,? *(?:{_VOIES_SURES}|{_VOIES_AMBIGUES}) +[^:,;|•·0-9]{{2,45}}", re.I),
+    # « Kerkstraat 12 »
+    re.compile(rf"[A-Za-zÀ-ÿ-]*(?:straat|laan|steenweg|weg|plein|dreef) +{_NUMERO}", re.I),
+]
+RE_LIGNE_ADRESSE = re.compile(r"^\W*(?:adresse(?!\s+(?:e-?)?mail)|domicile|domicili[ée]e?|adres)\b(?:\s+\w+)?\s*[:：]?\s*(.*)$", re.I)
+RE_LIEU_DIT = re.compile(r"^[A-ZÀ-Ý][^\d:@]{2,45}\s(?:[1-9]\d{0,2})\s?[A-Za-z]?$")      # « Au Fond du Bois 7 »
+
+
+def _retirer_localite(m: re.Match) -> str:
+    """Enlève « 4141 Louveigné » et rien de plus : la suite de la ligne peut parler du métier."""
+    cp, reste = m.group(1), m.group(2)
+    if not _cp_valide(cp, reste):
+        return m.group(0)                                  # « 2019 Technicien » : une année
+    noms = [len(l["nom"]) for l in LIEUX
+            if l["cp"] == cp and _normaliser(reste).startswith(_normaliser(l["nom"]))]
+    return " " + (reste[max(noms):] if noms else reste.partition(" ")[2])
+
+
+def retirer_adresse(cv_texte: str) -> str:
+    rue = extraire_coordonnees(cv_texte).get("rue")        # celle reprise dans l'en-tête de la lettre
+    lignes, sauter = [], False
+    for l in cv_texte.splitlines():
+        if sauter and l.strip():
+            sauter = False
+            if re.search(r"\d", l):                        # « Adresse : » seul, l'adresse est dessous
+                continue
+        m = RE_LIGNE_ADRESSE.match(l)
+        if m and (not m.group(1).strip() or re.search(r"\d|[:：]", l)):
+            sauter = not m.group(1).strip()
+            continue
+        if rue:
+            l = l.replace(rue, " ")
+        for motif in RE_ADRESSES:
+            l = motif.sub(" ", l)
+        sans_cp = RE_CP.sub(_retirer_localite, l)
+        if sans_cp != l and lignes and RE_LIEU_DIT.match(lignes[-1].strip()):
+            lignes.pop()                                   # rue sans mot « rue », juste au-dessus
+        lignes.append(sans_cp)
+    return "\n".join(lignes)
 
 
 def _entete_lettre(offre: dict, coord: dict | None = None) -> str:

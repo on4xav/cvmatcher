@@ -9,6 +9,8 @@ Application web (Flask) qui compare un CV aux offres d'emploi publiques du Forem
 - **Analyse détaillée** d'une offre : IA locale Ollama, API Claude, ou mots-clés sans IA.
 - **Lettre de motivation** : après l'analyse d'une offre, un brouillon adapté au CV et à l'offre
   (modifiable, à copier ou télécharger ; rien n'est enregistré).
+- **Carnet de bord** (site protégé par mot de passe) : démarches de recherche d'emploi, à imprimer
+  ou exporter pour le Forem. Contrairement au CV, il est enregistré, dans `carnet.db` sur le serveur.
 - **CV scannés / photos** : OCR local avec Tesseract (facultatif).
 - **Installable sur téléphone** (PWA) depuis Chrome.
 
@@ -60,6 +62,12 @@ Un seul compte, commun à toutes les personnes autorisées. Seule une empreinte 
 est enregistrée dans `.env`. La connexion dure 30 jours par appareil ; changer le mot de passe
 déconnecte tout le monde. Cinq essais par adresse IP et par quart d'heure. À utiliser en HTTPS.
 
+### Carnet de bord
+
+Une fois le mot de passe choisi, l'accueil montre deux tuiles : CV Matcher et le carnet de bord.
+Toutes les personnes qui ont le mot de passe voient **le même** carnet. Il est enregistré dans
+`carnet.db` (jamais sur GitHub) : à sauvegarder, par exemple avec le bouton « Exporter ».
+
 ## Appli sur téléphone (PWA, recommandé)
 
 Le site est installable comme une appli (HTTPS requis) : dans Chrome, bouton
@@ -106,6 +114,7 @@ En production, publier derrière un proxy HTTPS (Apache) et garder **un seul pro
 | `TRUST_PROXY` | `1` si HOST=127.0.0.1 | se fier aux en-têtes X-Forwarded-* |
 | `SITE_LOGIN` / `SITE_MDP_HASH` | – | accès protégé, écrits par `deploy/mot_de_passe.sh` (vides = site ouvert) |
 | `CONNEXION_JOURS` | `30` | durée d'une connexion |
+| `JOURNAL_FICHIER` | `carnet.db` | fichier du carnet de bord |
 | `OFFRES_MAJ_HEURE` | `5` | heure fixe du téléchargement quotidien des offres (vide = toutes les `OFFRES_MAJ_HEURES` heures) |
 | `OFFRES_NOUVELLES_JOURS` | `2` | badge « Nouveau » sur les offres publiées depuis N jours (aujourd'hui et hier) |
 | `OFFRES_MAJ_HEURES` | `6` | fréquence de mise à jour des offres, si `OFFRES_MAJ_HEURE` est vide |

@@ -15,6 +15,9 @@ BE.zip
 cv_matcher_public_01.py
 cv_matcher_public_02.py
 
+# Carnet de bord (données personnelles)
+carnet.db*
+
 # Secrets
 .env
 

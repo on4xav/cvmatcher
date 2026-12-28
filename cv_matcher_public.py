@@ -60,6 +60,8 @@ import pdfplumber
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
+import carnet
+
 # ============================================================================
 # Configuration
 # ============================================================================
@@ -198,6 +200,8 @@ SITE_LOGIN = os.environ.get("SITE_LOGIN", "").strip()
 SITE_MDP_HASH = os.environ.get("SITE_MDP_HASH", "").strip()
 # Un seul des deux réglages : on protège quand même (personne n'entre) plutôt que d'ouvrir.
 ACCES_PROTEGE = bool(SITE_LOGIN or SITE_MDP_HASH)
+app.config["ACCES_PROTEGE"] = ACCES_PROTEGE
+app.register_blueprint(carnet.bp)              # carnet de bord : seulement sur un site protégé
 CONNEXION_JOURS = int(os.environ.get("CONNEXION_JOURS", "30"))
 COOKIE_ACCES = "cvm_acces"
 MAX_ESSAIS = 5                                 # mots de passe essayés par IP...
@@ -286,6 +290,42 @@ def deconnexion():
     reponse.delete_cookie(COOKIE)
     reponse.delete_cookie(COOKIE_ACCES)
     return reponse
+
+
+PAGE_TUILES = r"""<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CV Matcher – accueil</title>
+<meta name="theme-color" content="#0B5E57">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="static/icone-192.png">
+<link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="CV Matcher">
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; background:#F6F5F1; color:#1C2430; font:16px/1.5 "Atkinson Hyperlegible",system-ui,sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:32px 16px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 20px; }
+  .tuiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; }
+  .tuile { display:block; background:#fff; border:1px solid #DDDAD2; border-radius:16px; padding:22px; color:inherit;
+           text-decoration:none; }
+  .tuile:hover, .tuile:focus-visible { border-color:#0B5E57; outline:2px solid #0B5E57; }
+  .tuile svg { display:block; margin-bottom:10px; }
+  .tuile strong { display:block; font-size:1.25rem; color:#0B5E57; }
+  .petit { font-size:.85rem; color:#4A5563; margin-top:28px; }
+  button { background:none; border:none; padding:8px 0; color:#0B5E57; text-decoration:underline; font:inherit; cursor:pointer; }
+</style></head><body><main>
+<h1>Ma recherche d'emploi</h1>
+<div class="tuiles">
+  <a class="tuile" href="matcher"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#0B5E57" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21M8 10.5l2 2 3.5-4"/></svg>
+    <strong>CV Matcher</strong>Comparer mon CV aux offres du Forem</a>
+  <a class="tuile" href="carnet"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#0B5E57" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h13v18H6zM9 3v18M3.5 7H6M3.5 12H6M3.5 17H6M12 8h4M12 12h4"/></svg>
+    <strong>Carnet de bord</strong>Noter mes démarches et les imprimer pour le Forem</a>
+</div>
+<p class="petit">Version {{ version }}</p>
+<form method="post" action="deconnexion"><button>Se déconnecter</button></form>
+</main></body></html>"""
 
 
 PAGE_CONNEXION = r"""<!doctype html>
@@ -1618,6 +1658,14 @@ print("=" * 60)
 # ============================================================================
 @app.route("/")
 def accueil():
+    """Site protégé : deux tuiles (CV Matcher, carnet de bord). Site ouvert : CV Matcher directement."""
+    if not ACCES_PROTEGE:
+        return matcher()
+    return render_template_string(PAGE_TUILES, version=VERSION)
+
+
+@app.route("/matcher")
+def matcher():
     return render_template_string(PAGE, protege=ACCES_PROTEGE, backend=MOTEUR, ttl=SESSION_TTL_MIN, synchro=texte_synchro(),
                                   attente_recherche=(" — le classement est ensuite affiné par l’IA"
                                                      if MOTEUR == "claude" and AFFINER_IA else ""),
@@ -1803,6 +1851,13 @@ def api_analyser():
     else:
         offres = classer(cv_texte, offres, nb_voulu)
 
+    postulees = {}
+    if ACCES_PROTEGE:
+        try:
+            postulees = carnet.candidatures()
+        except Exception as exc:  # noqa: BLE001 — le carnet ne doit pas bloquer la recherche
+            print(f"Carnet illisible : {exc}")
+
     # 4. Cache en mémoire, lié à un identifiant aléatoire
     effacer_session(request.cookies.get(COOKIE))
     sid = secrets.token_urlsafe(32)
@@ -1814,7 +1869,8 @@ def api_analyser():
         synchro=texte_synchro(), centre=[round(lat, 3), round(lon, 3)],
         offres=[{**{k: o.get(k) for k in ("titre", "lieu", "km", "contrat", "employeur", "lien",
                                            "niveau", "pct", "pos", "pourquoi", "publiee")},
-                 "nouveau": est_nouvelle(o.get("publiee", ""))}
+                 "nouveau": est_nouvelle(o.get("publiee", "")),
+                 "postulee": postulees.get(f"Forem {o.get('numero')}", "")}
                 for o in offres],
     ))
     reponse.set_cookie(COOKIE, sid, httponly=True, secure=request.is_secure, samesite="Strict")
@@ -1956,6 +2012,23 @@ def api_resume(i):
     if nouveau:
         _en_fond(t, flux_resume(s["offres"][i]), "resume")
     return _reponse_flux(t)
+
+
+@app.route("/api/postule/<int:i>", methods=["POST"])
+def api_postule(i):
+    """« J'ai postulé » : note la candidature dans le carnet de bord."""
+    if not ACCES_PROTEGE:
+        return jsonify(erreur="Le carnet de bord demande un site protégé par mot de passe."), 404
+    s = session_courante()
+    if not s:
+        return jsonify(erreur="Session expirée : notez cette candidature dans le carnet de bord."), 410
+    if not 0 <= i < len(s["offres"]):
+        return jsonify(erreur="Offre inconnue."), 404
+    try:
+        return jsonify(date=carnet.noter_candidature(s["offres"][i]))
+    except Exception as exc:  # noqa: BLE001
+        print(f"Erreur carnet : {exc}")
+        return jsonify(erreur="Le carnet n'a pas pu être enregistré, réessayez."), 500
 
 
 @app.route("/api/effacer", methods=["POST"])
@@ -2109,6 +2182,7 @@ PAGE = r"""<!doctype html>
 </head>
 <body>
 <main>
+  {% if protege %}<p style="margin:0 0 8px"><a href="./">← Accueil</a></p>{% endif %}
   <section id="ecran-depot">
     <h1>Trouvez les offres qui vous correspondent</h1>
     <p>Déposez votre CV : nous le comparons aux offres d'emploi du Forem près de chez vous.</p>
@@ -2354,6 +2428,21 @@ function afficherResultats(data) {
     }
     if (o.lien) fiche.append(el('p', { style: 'margin:10px 0 0' },
       el('a', { href: o.lien, target: '_blank', rel: 'noopener' }, 'Voir l\'offre sur le Forem ↗')));
+    {% if protege %}
+    const btnPostule = el('button', { type: 'button', class: 'btn btn-contour', style: 'margin-top:10px' });
+    const dejaPostule = d => { btnPostule.disabled = true;
+      btnPostule.textContent = `✓ Candidature du ${d.slice(8, 10)}/${d.slice(5, 7)} notée dans le carnet`; };
+    btnPostule.textContent = 'J\'ai postulé : noter dans mon carnet';
+    if (o.postulee) dejaPostule(o.postulee);
+    btnPostule.addEventListener('click', async () => {
+      btnPostule.disabled = true;
+      let d = {};
+      try { const r = await fetch(`api/postule/${i}`, { method: 'POST' }); d = await r.json(); } catch {}
+      if (d.date) dejaPostule(d.date);
+      else { btnPostule.disabled = false; btnPostule.textContent = d.erreur || 'Connexion impossible, réessayez'; }
+    });
+    fiche.append(btnPostule);
+    {% endif %}
     liste.append(fiche);
   });
   window.scrollTo(0, 0);

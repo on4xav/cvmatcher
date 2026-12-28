@@ -459,19 +459,39 @@ def _convertir(rec: dict) -> dict | None:
     }
 
 
+def _lire_offres(fichier: Path) -> list[dict]:
+    """Offres utilisables du fichier ; une fiche mal formée est ignorée, pas les autres."""
+    brut = json.loads(fichier.read_text(encoding="utf-8"))
+    if not isinstance(brut, list):
+        raise ValueError("le fichier ne contient pas une liste d'offres")
+    offres = []
+    for rec in brut:
+        try:
+            o = _convertir(rec)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if o:
+            offres.append(o)
+    return offres
+
+
 def _charger_fichier_offres():
     global OFFRES, OFFRES_MAJ
     if OFFRES_FICHIER.exists():
-        brut = json.loads(OFFRES_FICHIER.read_text(encoding="utf-8"))
-        OFFRES = [o for o in (_convertir(r) for r in brut) if o]
+        try:
+            OFFRES = _lire_offres(OFFRES_FICHIER)
+        except (OSError, ValueError) as exc:       # coupure de courant pendant l'écriture...
+            print(f"{OFFRES_FICHIER.name} illisible ({exc}) : les offres vont être retéléchargées.")
+            return
         OFFRES_MAJ = OFFRES_FICHIER.stat().st_mtime
         print(f"{len(OFFRES)} offres chargées depuis {OFFRES_FICHIER.name} "
               f"(mise à jour : {time.strftime('%d/%m %H:%M', time.localtime(OFFRES_MAJ))})")
 
 
 def telecharger_offres() -> bool:
-    """Télécharge l'export complet. En cas d'échec (quota, réseau), on garde
-    les offres déjà en mémoire."""
+    """Télécharge l'export complet. En cas d'échec (quota, réseau, export vide ou
+    tronqué), on garde les offres déjà en mémoire et leur fichier."""
+    global OFFRES, OFFRES_MAJ
     headers = {"Authorization": f"Apikey {ODWB_APIKEY}"} if ODWB_APIKEY else {}
     temporaire = OFFRES_FICHIER.with_suffix(".tmp")
     try:
@@ -484,9 +504,14 @@ def telecharger_offres() -> bool:
             with open(temporaire, "wb") as f:
                 for bloc in r.iter_content(1024 * 256):
                     f.write(bloc)
-        json.loads(temporaire.read_text(encoding="utf-8"))  # vérifie que le fichier est complet
+                f.flush()
+                os.fsync(f.fileno())    # sur le disque avant de remplacer l'ancien fichier
+        offres = _lire_offres(temporaire)
+        if not offres or len(offres) < len(OFFRES) / 10:
+            raise ValueError(f"export anormal ({len(offres)} offres, {len(OFFRES)} auparavant)")
         temporaire.replace(OFFRES_FICHIER)
-        _charger_fichier_offres()
+        OFFRES, OFFRES_MAJ = offres, time.time()
+        print(f"{len(OFFRES)} offres téléchargées.")
         return True
     except Exception as exc:  # noqa: BLE001
         print(f"Échec du téléchargement des offres : {exc}")
@@ -506,7 +531,7 @@ def derniere_echeance(maintenant: float) -> float:
 
 
 def offres_a_mettre_a_jour(maintenant: float) -> bool:
-    if not OFFRES_MAJ:
+    if not OFFRES_MAJ or not OFFRES:
         return True
     if OFFRES_MAJ_HEURE.isdigit():
         return OFFRES_MAJ < derniere_echeance(maintenant)
@@ -1039,6 +1064,11 @@ def analyser_offre(cv_texte: str, offre: dict) -> dict:
     return {**_analyser(cv_texte, offre), "postuler": postuler}
 
 
+def _phrases(v) -> list[str]:
+    """Liste de phrases de l'IA, même si elle a répondu une phrase seule ou rien."""
+    return [x.strip() for x in (v if isinstance(v, list) else [v]) if isinstance(x, str) and x.strip()]
+
+
 def _analyser(cv_texte: str, offre: dict) -> dict:
     mc = analyser_mots_cles(cv_texte, offre)
     if not offre.get("detail"):
@@ -1054,6 +1084,8 @@ def _analyser(cv_texte: str, offre: dict) -> dict:
         except json.JSONDecodeError:
             m = re.search(r"\{.*\}", texte, re.S)
             data = json.loads(m.group(0)) if m else {}
+        if not isinstance(data, dict) or not {"colle", "manque", "conseil"} & data.keys():
+            raise ValueError("réponse de forme inattendue")
     except Exception as exc:  # noqa: BLE001 — l'IA en panne ne doit pas bloquer la personne
         print(f"Erreur IA ({MOTEUR}) : {exc} -> analyse par mots-clés")
         mc["note"] = ["Analyse IA indisponible, résultat par mots-clés"] + mc["note"]
@@ -1061,16 +1093,17 @@ def _analyser(cv_texte: str, offre: dict) -> dict:
     # L'IA rédige ; la grille de mots-clés complète ce qu'elle aurait oublié
     # Le petit modèle local invente parfois : on écarte ce qui ne se retrouve pas dans
     # le CV (« ce qui colle ») ou dans le texte de l'offre (« demandé, absent »).
+    # Pas pour Claude : il reformule (« réparation de pannes » -> « dépannage »), et ce
+    # contrôle mot à mot supprimait des remarques justes.
+    verifier = _verifiable if MOTEUR == "ollama" else (lambda *_: True)
     texte_offre = " ".join(offre.get(k, "") for k in ("titre", "metier", "description"))
-    colle = [str(x) for x in data.get("colle", [])
-             if str(x).strip() and _verifiable(str(x), cv_texte, 0.5)][:4] or mc["colle"]
-    manque = [str(x) for x in data.get("manque", [])
-              if str(x).strip() and _verifiable(str(x), texte_offre, 0.6)][:3]
+    colle = [x for x in _phrases(data.get("colle")) if verifier(x, cv_texte, 0.5)][:4] or mc["colle"]
+    manque = [x for x in _phrases(data.get("manque")) if verifier(x, texte_offre, 0.6)][:3]
     for x in mc["manque"]:
         if len(manque) < 4 and not any(_sans_accents(x.split()[0]) in _sans_accents(m) for m in manque):
             manque.append(x)
     return {"colle": colle, "manque": manque, "note": mc["note"],
-            "conseil": str(data.get("conseil", "")) or mc["conseil"]}
+            "conseil": " ".join(_phrases(data.get("conseil"))) or mc["conseil"]}
 
 
 # ============================================================================
@@ -1466,7 +1499,7 @@ def flux_resume(offre: dict):
 # Seulement avec l'API Claude (rapide) ; en cas de panne, le classement par mots reste.
 # ============================================================================
 AFFINER_IA = os.environ.get("AFFINER_IA", "1").strip() != "0"
-AFFINER_OFFRES = int(os.environ.get("AFFINER_OFFRES", "60"))   # offres relues par l'IA
+AFFINER_OFFRES = int(os.environ.get("AFFINER_OFFRES", "60"))   # offres relues par l'IA (au moins celles affichées)
 AFFINER_LOT = 20                                                # offres par appel (appels en parallèle)
 AFFINER_SCHEMA = {
     "type": "object",
@@ -1522,7 +1555,7 @@ def affiner_classement(cv_texte: str, offres: list[dict], limite: int) -> tuple[
     if MOTEUR != "claude" or not AFFINER_IA or not offres:
         return offres[:limite], False
     from concurrent.futures import ThreadPoolExecutor
-    candidats = list(enumerate(offres[:AFFINER_OFFRES]))
+    candidats = list(enumerate(offres[:max(AFFINER_OFFRES, limite)]))
     lots = [candidats[k:k + AFFINER_LOT] for k in range(0, len(candidats), AFFINER_LOT)]
     cv = cv_pour_llm(cv_texte)[:4000]
 
@@ -1539,18 +1572,13 @@ def affiner_classement(cv_texte: str, offres: list[dict], limite: int) -> tuple[
             notes.update(n)
     if not notes:
         return offres[:limite], False
-    notees, autres = [], []
-    for k, o in enumerate(offres):
-        if k in notes:
-            note, raison = notes[k]
-            o["pourquoi"] = (f"{raison} " if raison else "") + f"(Score par mots-clés : {o['pct']} %.)"
-            o["pct"] = note
-            o["niveau"] = 3 if note >= 70 else 2 if note >= 45 else 1
-            notees.append(o)
-        else:
-            autres.append(o)
-    notees.sort(key=lambda o: o["pct"], reverse=True)
-    return (notees + autres)[:limite], True
+    for k, (note, raison) in notes.items():
+        o = offres[k]
+        o["pourquoi"] = (f"{raison} " if raison else "") + f"(Score par mots-clés : {o['pct']} %.)"
+        o["pct"] = note
+        o["niveau"] = 3 if note >= 70 else 2 if note >= 45 else 1
+    # Une offre non notée (lot en panne) garde son score par mots, à sa place dans la liste
+    return sorted(offres, key=lambda o: o["pct"], reverse=True)[:limite], True
 
 
 MOTEUR = detecter_moteur()

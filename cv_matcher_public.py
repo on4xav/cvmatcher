@@ -36,6 +36,8 @@ Plus tard avec gunicorn : UN SEUL processus (le cache est en mémoire de ce proc
     venv/bin/gunicorn -w 1 --threads 8 -b 127.0.0.1:8001 --timeout 300 cv_matcher_public:app
 """
 
+import hashlib
+import hmac
 import html
 import io
 import json
@@ -48,8 +50,11 @@ import time
 from pathlib import Path
 
 import requests
-from flask import Flask, Request, Response, jsonify, make_response, render_template_string, request
+from flask import (Flask, Request, Response, jsonify, make_response, redirect, render_template_string,
+                   request, url_for)
+from itsdangerous import BadData, URLSafeTimedSerializer          # installé avec Flask
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash
 
 import pdfplumber
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -182,6 +187,138 @@ def nettoyeur():
 
 
 threading.Thread(target=nettoyeur, daemon=True).start()
+
+
+# ============================================================================
+# Accès protégé (facultatif) : un identifiant et un mot de passe communs
+# ============================================================================
+# Réglés par deploy/mot_de_passe.sh, qui n'enregistre dans .env qu'une empreinte du
+# mot de passe. Sans ces deux réglages, le site reste ouvert à tous.
+SITE_LOGIN = os.environ.get("SITE_LOGIN", "").strip()
+SITE_MDP_HASH = os.environ.get("SITE_MDP_HASH", "").strip()
+# Un seul des deux réglages : on protège quand même (personne n'entre) plutôt que d'ouvrir.
+ACCES_PROTEGE = bool(SITE_LOGIN or SITE_MDP_HASH)
+CONNEXION_JOURS = int(os.environ.get("CONNEXION_JOURS", "30"))
+COOKIE_ACCES = "cvm_acces"
+MAX_ESSAIS = 5                                 # mots de passe essayés par IP...
+FENETRE_ESSAIS = 15 * 60                       # ...par quart d'heure
+ESSAIS_PAR_IP: dict[str, list[float]] = {}
+# Pages nécessaires avant la connexion (icônes et installation de l'appli : rien de privé)
+PAGES_LIBRES = {"connexion", "static", "manifeste", "service_worker"}
+# Le cookie est signé avec une clé tirée de l'empreinte : il survit aux redémarrages
+# (mises à jour), et changer le mot de passe déconnecte tout le monde.
+_SIGNATURE = URLSafeTimedSerializer(
+    hashlib.sha256(f"cvmatcher|{SITE_LOGIN}|{SITE_MDP_HASH}".encode()).digest(), salt="acces")
+
+
+def est_connecte() -> bool:
+    if not (SITE_LOGIN and SITE_MDP_HASH):
+        return False                           # réglage incomplet : clé de signature devinable
+    try:
+        return _SIGNATURE.loads(request.cookies.get(COOKIE_ACCES, ""),
+                                max_age=CONNEXION_JOURS * 86400) == "ok"
+    except BadData:
+        return False
+
+
+def _essai_autorise(ip: str) -> bool:
+    """Compte l'essai AVANT de vérifier : des essais simultanés ne passent pas la limite."""
+    limite = time.time() - FENETRE_ESSAIS
+    with VERROU_IP:
+        for k in [k for k, v in ESSAIS_PAR_IP.items() if v[-1] < limite]:
+            del ESSAIS_PAR_IP[k]
+        essais = [t for t in ESSAIS_PAR_IP.get(ip, []) if t >= limite]
+        if len(essais) >= MAX_ESSAIS:
+            return False
+        ESSAIS_PAR_IP[ip] = essais + [time.time()]
+        return True
+
+
+def _identifiants_valides(login: str, mdp: str) -> bool:
+    if not (SITE_LOGIN and SITE_MDP_HASH) or len(mdp) > 200:
+        return False
+    try:
+        mdp_ok = check_password_hash(SITE_MDP_HASH, mdp)
+    except ValueError:                         # empreinte abîmée dans .env
+        print("ATTENTION : SITE_MDP_HASH illisible, relancez deploy/mot_de_passe.sh")
+        return False
+    return hmac.compare_digest(login.strip().lower().encode(), SITE_LOGIN.lower().encode()) and mdp_ok
+
+
+@app.before_request
+def verifier_acces():
+    if not ACCES_PROTEGE or request.endpoint in PAGES_LIBRES or est_connecte():
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify(erreur="Vous n'êtes plus connecté : rechargez la page pour vous reconnecter."), 401
+    return redirect(url_for("connexion"))
+
+
+@app.route("/connexion", methods=["GET", "POST"])
+def connexion():
+    if not ACCES_PROTEGE or est_connecte():
+        return redirect(url_for("accueil"))
+    erreur, code = "", 200
+    if request.method == "POST":
+        ip = request.remote_addr or "?"
+        if not _essai_autorise(ip):
+            erreur, code = f"Trop d'essais : réessayez dans {FENETRE_ESSAIS // 60} minutes.", 429
+        elif _identifiants_valides(request.form.get("login", ""), request.form.get("mdp", "")):
+            with VERROU_IP:
+                ESSAIS_PAR_IP.pop(ip, None)
+            reponse = redirect(url_for("accueil"))
+            # Lax et non Strict : sinon, en arrivant par un lien d'un autre site, il
+            # faudrait se reconnecter. Les envois (POST) venus d'ailleurs restent bloqués.
+            reponse.set_cookie(COOKIE_ACCES, _SIGNATURE.dumps("ok"), max_age=CONNEXION_JOURS * 86400,
+                               httponly=True, secure=request.is_secure, samesite="Lax")
+            return reponse
+        else:
+            erreur, code = "Identifiant ou mot de passe incorrect.", 401
+    reponse = make_response(render_template_string(PAGE_CONNEXION, erreur=erreur), code)
+    reponse.headers["Cache-Control"] = "no-store"
+    return reponse
+
+
+@app.route("/deconnexion", methods=["POST"])
+def deconnexion():
+    effacer_session(request.cookies.get(COOKIE))
+    reponse = redirect(url_for("connexion"))
+    reponse.delete_cookie(COOKIE)
+    reponse.delete_cookie(COOKIE_ACCES)
+    return reponse
+
+
+PAGE_CONNEXION = r"""<!doctype html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CV Matcher – connexion</title>
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0B5E57">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="static/icone-192.png">
+<link rel="apple-touch-icon" href="static/apple-touch-icon.png">
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; background:#F6F5F1; color:#1C2430; font:16px/1.5 "Atkinson Hyperlegible",system-ui,sans-serif; }
+  main { max-width:400px; margin:0 auto; padding:40px 16px; }
+  h1 { font-size:1.6rem; margin:0 0 4px; color:#0B5E57; }
+  form { background:#fff; border:1px solid #DDDAD2; border-radius:16px; padding:18px; margin-top:16px; }
+  label { display:block; font-weight:700; margin-bottom:14px; }
+  input { display:block; width:100%; min-height:48px; margin-top:6px; padding:0 12px; font:inherit;
+          font-weight:400; border:1.5px solid #9AA6A3; border-radius:10px; }
+  button { width:100%; min-height:56px; border:none; border-radius:12px; background:#0B5E57; color:#fff;
+           font:inherit; font-size:1.1rem; font-weight:700; cursor:pointer; }
+  .erreur { background:#FBEAE4; color:#7A2E12; border-radius:10px; padding:10px 12px; margin:0 0 14px; }
+</style></head><body><main>
+<h1>CV Matcher</h1>
+<p style="margin:0">Accès réservé : connectez-vous pour continuer.</p>
+<form method="post" action="connexion">
+  {% if erreur %}<p class="erreur" role="alert">{{ erreur }}</p>{% endif %}
+  <label>Identifiant<input name="login" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>
+  <label>Mot de passe<input name="mdp" type="password" autocomplete="current-password" required></label>
+  <button type="submit">Se connecter</button>
+</form>
+</main></body></html>"""
 
 
 # ============================================================================
@@ -1385,6 +1522,9 @@ VERSION = lire_version()
 print("=" * 60)
 print(f"  CV Matcher version {VERSION}")
 print(f"  Moteur d'analyse détaillée : {MOTEUR_LIBELLE}")
+print("  Accès : " + ("protégé par mot de passe" if ACCES_PROTEGE else "ouvert à tous (deploy/mot_de_passe.sh)"))
+if ACCES_PROTEGE and not (SITE_LOGIN and SITE_MDP_HASH):
+    print("  !! SITE_LOGIN ou SITE_MDP_HASH manque : personne ne peut se connecter")
 print("=" * 60)
 
 
@@ -1393,7 +1533,7 @@ print("=" * 60)
 # ============================================================================
 @app.route("/")
 def accueil():
-    return render_template_string(PAGE, backend=MOTEUR, ttl=SESSION_TTL_MIN, synchro=texte_synchro(),
+    return render_template_string(PAGE, protege=ACCES_PROTEGE, backend=MOTEUR, ttl=SESSION_TTL_MIN, synchro=texte_synchro(),
                                   attente_recherche=(" — le classement est ensuite affiné par l’IA"
                                                      if MOTEUR == "claude" and AFFINER_IA else ""),
                                   moteur=MOTEUR_LIBELLE, version=VERSION, max_mo=MAX_CV_MO,
@@ -1956,6 +2096,9 @@ PAGE = r"""<!doctype html>
       <strong>{{ synchro }}</strong><br>
       Analyse détaillée : {{ moteur }}<br>
       Version {{ version }}</p>
+    {% if protege %}
+    <form method="post" action="deconnexion"><button type="submit" class="lien-carte">Se déconnecter</button></form>
+    {% endif %}
   </section>
 
   <section id="ecran-resultats" class="cache">

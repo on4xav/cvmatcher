@@ -49,6 +49,17 @@ stocké dans `/etc/caddy/duckdns.env`), sans les ports 80/443. CV Matcher repass
 `HOST=127.0.0.1` : il n'est plus joignable qu'en HTTPS. Sur la box, rediriger le port TCP
 8443 vers le Raspberry. Adresse : `https://ton-nom.duckdns.org:8443`.
 
+### Protéger l'accès par un mot de passe (facultatif)
+
+```bash
+sudo deploy/mot_de_passe.sh             # demande l'identifiant et le mot de passe
+sudo deploy/mot_de_passe.sh --retirer   # rouvre le site à tous
+```
+
+Un seul compte, commun à toutes les personnes autorisées. Seule une empreinte du mot de passe
+est enregistrée dans `.env`. La connexion dure 30 jours par appareil ; changer le mot de passe
+déconnecte tout le monde. Cinq essais par adresse IP et par quart d'heure. À utiliser en HTTPS.
+
 ## Appli sur téléphone (PWA, recommandé)
 
 Le site est installable comme une appli (HTTPS requis) : dans Chrome, bouton
@@ -93,6 +104,8 @@ En production, publier derrière un proxy HTTPS (Apache) et garder **un seul pro
 | `CLAUDE_MODEL` / `EFFORT_CLAUDE` | `claude-haiku-5-5` / `low` | modèle Claude et profondeur de sa réflexion |
 | `HOST` / `PORT` | `127.0.0.1` / `8001` | adresse d'écoute |
 | `TRUST_PROXY` | `1` si HOST=127.0.0.1 | se fier aux en-têtes X-Forwarded-* |
+| `SITE_LOGIN` / `SITE_MDP_HASH` | – | accès protégé, écrits par `deploy/mot_de_passe.sh` (vides = site ouvert) |
+| `CONNEXION_JOURS` | `30` | durée d'une connexion |
 | `OFFRES_MAJ_HEURE` | `5` | heure fixe du téléchargement quotidien des offres (vide = toutes les `OFFRES_MAJ_HEURES` heures) |
 | `OFFRES_NOUVELLES_JOURS` | `2` | badge « Nouveau » sur les offres publiées depuis N jours (aujourd'hui et hier) |
 | `OFFRES_MAJ_HEURES` | `6` | fréquence de mise à jour des offres, si `OFFRES_MAJ_HEURE` est vide |
